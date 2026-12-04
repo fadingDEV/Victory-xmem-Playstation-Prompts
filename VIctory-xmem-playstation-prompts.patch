@@ -1,0 +1,3868 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index c74f7f9df0123da4c03381890a017f2d83f15d8d..7ab644ac672183d94dd2edd0fc31b84e70964ad3 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -766,7 +766,12 @@ version = "0.1.0"
+ name = "victory-game"
+ version = "0.1.0"
+ dependencies = [
++ "anyhow",
+  "memchr",
++ "tracing",
++ "victory-formats",
++ "victory-loader",
++ "windows-sys",
+  "zlib-rs",
+ ]
+ 
+diff --git a/README.md b/README.md
+index 00398765f032c5548858b2066157367f0e0abee2..27b9bcb0d78abc422cff67fd079e155c4afdba79 100644
+--- a/README.md
++++ b/README.md
+@@ -127,6 +127,7 @@ existing `local/menu.conf` is migrated once, with a backup at
+ | `VICTORY_PANEL` | `full` | `full`, `compact`, `fps`, `off`; `F3` hides, `Shift+F3` steps |
+ | `VICTORY_LOG` | `info` | `info`, `warn`, `error`, `off` |
+ | `VICTORY_KBM_PC` | unset | `1`: PC-style keyboard and mouse |
++| `VICTORY_PROMPTS` | `xbox` | `playstation`: PlayStation button pictures |
+ | `VICTORY_DUALSENSE` | unset | `1`: DualSense light bar, triggers and haptics |
+ | `VICTORY_DUALSHOCK` | unset | `1`: DualShock 4 light bar only |
+ | `VICTORY_WARM` | unset | `0`: no pipeline preparation |
+@@ -183,6 +184,14 @@ A controller works, as does the keyboard while the window has focus.
+ mouse-lock keys, DualSense/DualShock details and controller settings are in
+ [docs/CONTROLS.md](docs/CONTROLS.md).
+ 
++Set `VICTORY_PROMPTS=playstation` in `run.conf` or pass it after
++`./run.sh play` to show PlayStation button pictures. You can also choose
++**Controller prompts** in F1 and restart. The setting applies to the supported
++Xbox Series master executable regardless of how the controller is connected.
++The settings diagram and animated hold prompts use their original artwork.
++The in-memory icon redraw is adapted from
++[Darner's PlayStation prompt implementation](https://github.com/tyr0nsur/Darner/blob/e3dc83a1d3b8fd16de2302d496d4cb11b25bc38f/crates/darner-game/src/prompts/playstation.rs).
++
+ ## Benchmark
+ 
+ ```sh
+diff --git a/apps/victory/src/run.rs b/apps/victory/src/run.rs
+index aa412ffb7de2b27d4481b65405a10b2a9016a8ca..7cdedadbf40c26501ef39b025ef971b3273431aa 100644
+--- a/apps/victory/src/run.rs
++++ b/apps/victory/src/run.rs
+@@ -136,7 +136,8 @@ pub fn run(
+     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
+     let mut prepared = victory_loader::prepare(&original)?;
+     let hash = prepared.original_hash.to_hex();
+-    match victory_game::identify(&hash) {
++    let build = victory_game::identify(&hash);
++    match build {
+         Some(build) => println!("build          {} ({hash})", build.label),
+         None => println!("build          unknown ({hash})"),
+     }
+@@ -436,6 +437,9 @@ pub fn run(
+         println!("not executing (pass --execute to start the title)");
+         return Ok(());
+     }
++    // SAFETY: the original build was identified before mapping and nothing
++    // of the title has run yet.
++    unsafe { victory_game::playstation_prompts::apply_asked(&image, build) };
+     victory_loader::report_crashes();
+     victory_loader::set_before_thread_shutdown(victory_hle::known_pipelines::flush);
+     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+diff --git a/crates/victory-formats/src/gfx.rs b/crates/victory-formats/src/gfx.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..01cedd745ea106c0d20882db22e50b5543d69968
+--- /dev/null
++++ b/crates/victory-formats/src/gfx.rs
+@@ -0,0 +1,1041 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Ported to VIctory-xmem on 2026-12-04 from tyr0nsur/Darner.
++// Source revision: e3dc83a1d3b8fd16de2302d496d4cb11b25bc38f.
++// crates/darner-formats/src/gfx.rs
++// Imported for the VIctory-xmem prompt movie.
++
++//! Scaleform GFx movies: the `GFX` container around a SWF tag stream.
++//!
++//! Reads an uncompressed movie's shapes, sprites, placements and class
++//! names, writes solid vector shapes, and builds a copy of a movie with some
++//! of its shapes replaced. It does not read compressed (`CFX`) movies, and it
++//! does not interpret scripts, fonts, bitmaps or placement matrices.
++
++use std::collections::HashMap;
++use std::ops::Range;
++
++/// Tag codes of the SWF tag stream.
++const END: u16 = 0;
++const SHOW_FRAME: u16 = 1;
++const PLACE_OBJECT: u16 = 4;
++const REMOVE_OBJECT: u16 = 5;
++const DEFINE_BUTTON: u16 = 7;
++const DEFINE_BUTTON_2: u16 = 34;
++const PLACE_OBJECT_2: u16 = 26;
++const REMOVE_OBJECT_2: u16 = 28;
++const DEFINE_SHAPE_3: u16 = 32;
++const DEFINE_SPRITE: u16 = 39;
++const PLACE_OBJECT_3: u16 = 70;
++const SYMBOL_CLASS: u16 = 76;
++
++/// A tag header's length field when the real length follows as a `u32`.
++const LONG_TAG: u16 = 0x3F;
++/// `PlaceObject2` flags: the placement changes the character at its depth,
++/// and it names a character.
++const PLACE_MOVES: u8 = 1;
++const PLACE_NAMES_CHARACTER: u8 = 2;
++/// A `PlaceObject2` flag: the placed character is a mask over deeper ones.
++const PLACE_CLIPS: u8 = 0x40;
++/// Style change flags of a shape record.
++const MOVE_TO: u32 = 0b00001;
++const FILL_STYLE_0: u32 = 0b00010;
++/// The bytes of a movie's header: `GFX`, a version and the movie's length.
++pub const HEADER_BYTES: usize = 8;
++/// The widest signed field a shape's bounds or a move can have, bits.
++const WIDEST_FIELD_BITS: u32 = 31;
++/// The widest signed delta an edge can have, bits (a 4-bit count plus 2).
++const WIDEST_EDGE_BITS: u32 = 17;
++
++/// A position in twips (a twentieth of a pixel), y down.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Point {
++    pub x: i32,
++    pub y: i32,
++}
++
++/// One edge of a contour, from where the previous one ended, in points of
++/// some kind `P` (twips for a shape).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Edge<P = Point> {
++    Line(P),
++    /// A quadratic curve.
++    Curve {
++        control: P,
++        to: P,
++    },
++}
++
++impl<P: Copy> Edge<P> {
++    /// The edge's control and end; a line's control is its end.
++    pub fn points(self) -> [P; 2] {
++        match self {
++            Self::Line(to) => [to, to],
++            Self::Curve { control, to } => [control, to],
++        }
++    }
++
++    /// The same edge with every point moved by `place`.
++    pub fn map<Q>(self, place: impl Fn(P) -> Q) -> Edge<Q> {
++        match self {
++            Self::Line(to) => Edge::Line(place(to)),
++            Self::Curve { control, to } => Edge::Curve {
++                control: place(control),
++                to: place(to),
++            },
++        }
++    }
++}
++
++/// One closed outline, in points of some kind `P` (twips for a shape).
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Contour<P = Point> {
++    pub start: P,
++    pub edges: Vec<Edge<P>>,
++}
++
++impl<P: Copy> Contour<P> {
++    /// Its start, then each edge's control and end.
++    pub fn points(&self) -> impl Iterator<Item = P> + '_ {
++        std::iter::once(self.start).chain(self.edges.iter().flat_map(|edge| edge.points()))
++    }
++
++    /// The same outline with every point moved by `place`.
++    pub fn map<Q>(&self, place: impl Fn(P) -> Q) -> Contour<Q> {
++        Contour {
++            start: place(self.start),
++            edges: self.edges.iter().map(|edge| edge.map(&place)).collect(),
++        }
++    }
++
++    /// Whether its last edge ends where it starts.
++    fn closed(&self) -> bool
++    where
++        P: PartialEq,
++    {
++        self.edges
++            .last()
++            .is_some_and(|edge| edge.points()[1] == self.start)
++    }
++}
++
++/// The body of a `DefineShape3` tag, made by [`shape`]. It carries the id
++/// of the shape it defines.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct ShapeBody {
++    id: u16,
++    bytes: Vec<u8>,
++}
++
++/// What one placement tag does at its depth.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Change {
++    /// A character placed at a free depth.
++    Place(u16),
++    /// A character placed at a free depth as a mask over deeper ones.
++    Mask(u16),
++    /// The character at the depth replaced by this one.
++    Replace(u16),
++    /// The character at the depth moved or recoloured.
++    Modify,
++    /// The character at the depth removed.
++    Remove,
++    /// A placement this module does not read (`PlaceObject3`).
++    Unread,
++}
++
++/// A depth of a timeline: deeper characters are drawn first.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
++pub struct Depth(pub u16);
++
++/// One placement tag of a timeline.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Placement {
++    /// The frame it is in, counted from 0.
++    pub frame: u16,
++    pub depth: Depth,
++    pub change: Change,
++}
++
++/// A sprite and its own timeline.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Sprite {
++    pub id: u16,
++    pub placements: Vec<Placement>,
++}
++
++/// One tag of a tag stream: its code, where its header starts and its body.
++#[derive(Clone, Debug, PartialEq, Eq)]
++struct Tag {
++    code: u16,
++    start: usize,
++    body: Range<usize>,
++}
++
++fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {
++    Some(u16::from_le_bytes(*bytes.get(at..)?.first_chunk()?))
++}
++
++fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
++    Some(u32::from_le_bytes(*bytes.get(at..)?.first_chunk()?))
++}
++
++/// The tags in `range` of `bytes`, up to and including the first end tag.
++/// `None` when a tag runs past the range.
++fn tags(bytes: &[u8], range: Range<usize>) -> Option<Vec<Tag>> {
++    let mut found = Vec::new();
++    let mut at = range.start;
++    while at < range.end {
++        let head = u16_at(bytes, at)?;
++        let code = head >> 6;
++        let (body, len) = match head & LONG_TAG {
++            LONG_TAG => (
++                at.checked_add(6)?,
++                usize::try_from(u32_at(bytes, at.checked_add(2)?)?).ok()?,
++            ),
++            short => (at.checked_add(2)?, usize::from(short)),
++        };
++        let end = body.checked_add(len).filter(|&end| end <= range.end)?;
++        found.push(Tag {
++            code,
++            start: at,
++            body: body..end,
++        });
++        if code == END {
++            break;
++        }
++        at = end;
++    }
++    Some(found)
++}
++
++/// The placements among `tags` of `bytes`, frame by frame. `None` when a
++/// placement's body is too short for its fields.
++fn placements(bytes: &[u8], tags: &[Tag]) -> Option<Vec<Placement>> {
++    let mut found = Vec::new();
++    let mut frame = 0u16;
++    for tag in tags {
++        let body = bytes.get(tag.body.clone())?;
++        let (depth, change) = match tag.code {
++            SHOW_FRAME => {
++                frame = frame.saturating_add(1);
++                continue;
++            }
++            // A character, then a depth.
++            PLACE_OBJECT => (u16_at(body, 2)?, Change::Place(u16_at(body, 0)?)),
++            // Flags, a depth, then the character when the flags name one.
++            PLACE_OBJECT_2 => {
++                let flags = *body.first()?;
++                let moves = flags & PLACE_MOVES != 0;
++                let change = match (moves, flags & PLACE_NAMES_CHARACTER != 0) {
++                    (false, true) if flags & PLACE_CLIPS != 0 => Change::Mask(u16_at(body, 3)?),
++                    (false, true) => Change::Place(u16_at(body, 3)?),
++                    (true, true) => Change::Replace(u16_at(body, 3)?),
++                    (_, false) => Change::Modify,
++                };
++                (u16_at(body, 1)?, change)
++            }
++            // Two bytes of flags, then a depth.
++            PLACE_OBJECT_3 => (u16_at(body, 2)?, Change::Unread),
++            // A character, then a depth; or the depth alone.
++            REMOVE_OBJECT => (u16_at(body, 2)?, Change::Remove),
++            REMOVE_OBJECT_2 => (u16_at(body, 0)?, Change::Remove),
++            _ => continue,
++        };
++        found.push(Placement {
++            frame,
++            depth: Depth(depth),
++            change,
++        });
++    }
++    Some(found)
++}
++
++/// Whether `header` starts an uncompressed movie `len` bytes long.
++#[must_use]
++pub fn names_movie(header: &[u8; HEADER_BYTES], len: usize) -> bool {
++    let [b'G', b'F', b'X', _, length @ ..] = *header else {
++        return false;
++    };
++    usize::try_from(u32::from_le_bytes(length)).is_ok_and(|length| length == len)
++}
++
++/// An uncompressed movie with its top-level tags listed.
++pub struct Movie<'a> {
++    bytes: &'a [u8],
++    /// Where the first tag starts, after the header.
++    first: usize,
++    tags: Vec<Tag>,
++    /// How many `DefineShape3` tags define each shape id.
++    shape_counts: HashMap<u16, usize>,
++}
++
++impl<'a> Movie<'a> {
++    /// Lists the tags of `bytes`. `None` when they are not an uncompressed
++    /// movie, the length in the header is not theirs, or a tag runs past
++    /// the end.
++    #[must_use]
++    pub fn parse(bytes: &'a [u8]) -> Option<Self> {
++        if !names_movie(bytes.first_chunk()?, bytes.len()) {
++            return None;
++        }
++        // The frame rectangle: a 5-bit field width, then four fields; the
++        // frame rate and the frame count follow it.
++        let field_bits = usize::from(bytes.get(8)? >> 3);
++        let first = 8 + (5 + 4 * field_bits).div_ceil(8) + 4;
++        let tags = tags(bytes, first..bytes.len())?;
++        let mut shape_counts = HashMap::new();
++        let shapes = tags.iter().filter(|tag| tag.code == DEFINE_SHAPE_3);
++        for id in shapes.filter_map(|tag| u16_at(bytes.get(tag.body.clone())?, 0)) {
++            *shape_counts.entry(id).or_insert(0) += 1;
++        }
++        Some(Self {
++            bytes,
++            first,
++            tags,
++            shape_counts,
++        })
++    }
++
++    fn bodies(&self, code: u16) -> impl Iterator<Item = &'a [u8]> {
++        let bytes = self.bytes;
++        self.tags
++            .iter()
++            .filter(move |tag| tag.code == code)
++            .filter_map(move |tag| bytes.get(tag.body.clone()))
++    }
++
++    /// How many `DefineShape3` tags define each shape id.
++    #[must_use]
++    pub fn shape_counts(&self) -> &HashMap<u16, usize> {
++        &self.shape_counts
++    }
++
++    /// The bounds and the first fill of the shape `id`, when one
++    /// `DefineShape3` defines it and its fields can be read.
++    #[must_use]
++    pub fn shape_look(&self, id: u16) -> Option<ShapeLook> {
++        if self.shape_counts.get(&id) != Some(&1) {
++            return None;
++        }
++        let body = self
++            .bodies(DEFINE_SHAPE_3)
++            .find(|body| u16_at(body, 0) == Some(id))?;
++        look(body.get(2..)?)
++    }
++
++    /// Whether the movie defines buttons, whose records place characters
++    /// this module does not read.
++    #[must_use]
++    pub fn defines_buttons(&self) -> bool {
++        self.tags
++            .iter()
++            .any(|tag| matches!(tag.code, DEFINE_BUTTON | DEFINE_BUTTON_2))
++    }
++
++    /// The placements of the movie's own timeline. `None` when one is too
++    /// short for its fields.
++    #[must_use]
++    pub fn timeline(&self) -> Option<Vec<Placement>> {
++        placements(self.bytes, &self.tags)
++    }
++
++    /// The movie's sprites: an id, a frame count, then tags of their own.
++    /// `None` when a sprite's tags run past its body or a placement is too
++    /// short.
++    #[must_use]
++    pub fn sprites(&self) -> Option<Vec<Sprite>> {
++        self.bodies(DEFINE_SPRITE)
++            .map(|body| {
++                let own = tags(body, 4..body.len())?;
++                Some(Sprite {
++                    id: u16_at(body, 0)?,
++                    placements: placements(body, &own)?,
++                })
++            })
++            .collect()
++    }
++
++    /// The class name the movie gives each character it exports, without
++    /// its NUL: a count, then a character id and a name each. `None` when a
++    /// table is cut short.
++    #[must_use]
++    pub fn classes(&self) -> Option<Vec<(u16, &'a [u8])>> {
++        let mut found = Vec::new();
++        for body in self.bodies(SYMBOL_CLASS) {
++            let mut rest = body.get(2..)?;
++            for _ in 0..u16_at(body, 0)? {
++                let id = u16_at(rest, 0)?;
++                let named = rest.get(2..)?;
++                let end = named.iter().position(|&byte| byte == 0)?;
++                found.push((id, named.get(..end)?));
++                rest = named.get(end + 1..)?;
++            }
++        }
++        Some(found)
++    }
++
++    /// A copy of the movie in which each body replaces the shape it names,
++    /// and every other tag is as it was. `None` when two bodies name one
++    /// shape, or a body names no `DefineShape3` or more than one.
++    #[must_use]
++    pub fn replace_shapes(&self, bodies: &[ShapeBody]) -> Option<Vec<u8>> {
++        let counts = &self.shape_counts;
++        let mut by_id = HashMap::with_capacity(bodies.len());
++        for body in bodies {
++            if counts.get(&body.id) != Some(&1) || by_id.insert(body.id, body).is_some() {
++                return None;
++            }
++        }
++        let mut out = Vec::with_capacity(self.bytes.len());
++        out.extend(self.bytes.get(..self.first)?);
++        for tag in &self.tags {
++            let id = (tag.code == DEFINE_SHAPE_3)
++                .then(|| u16_at(self.bytes.get(tag.body.clone())?, 0))
++                .flatten();
++            match id.and_then(|id| by_id.get(&id)) {
++                Some(body) => {
++                    out.extend(((DEFINE_SHAPE_3 << 6) | LONG_TAG).to_le_bytes());
++                    out.extend(u32::try_from(body.bytes.len()).ok()?.to_le_bytes());
++                    out.extend(&body.bytes);
++                }
++                None => out.extend(self.bytes.get(tag.start..tag.body.end)?),
++            }
++        }
++        let len = u32::try_from(out.len()).ok()?.to_le_bytes();
++        out.get_mut(4..8)?.copy_from_slice(&len);
++        Some(out)
++    }
++}
++
++/// A defined shape seen from outside: its bounds in twips, and the colour
++/// of its first fill style when that fill is solid.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct ShapeLook {
++    /// The left and top edges.
++    pub low: Point,
++    /// The right and bottom edges.
++    pub high: Point,
++    pub rgba: Option<[u8; 4]>,
++}
++
++/// A shape's look from the bytes after its id: the bounds (a 5-bit field
++/// width, then x min, x max, y min, y max), then the fill styles (a count,
++/// `0xFF` and a `u16` for a long one; a solid one is a type 0 and RGBA).
++fn look(bytes: &[u8]) -> Option<ShapeLook> {
++    let width = u32::from(*bytes.first()? >> 3);
++    let field = |index: u32| -> Option<i32> {
++        let start = 5 + index * width;
++        let mut value = 0u32;
++        for bit in start..start + width {
++            let byte = *bytes.get(usize::try_from(bit / 8).ok()?)?;
++            value = (value << 1) | u32::from((byte >> (7 - bit % 8)) & 1);
++        }
++        // Sign-extended from the field's top bit; a field of no bits is 0.
++        let unused = 32 - width.max(1);
++        Some((value << unused).cast_signed() >> unused)
++    };
++    let [left, right, top, bottom] = [field(0)?, field(1)?, field(2)?, field(3)?];
++    let mut at = usize::try_from((5 + 4 * width).div_ceil(8)).ok()?;
++    let count = match *bytes.get(at)? {
++        0xFF => {
++            at += 2;
++            u16_at(bytes, at - 1)?
++        }
++        short => u16::from(short),
++    };
++    let rgba = match (count, bytes.get(at + 1)) {
++        (1.., Some(0)) => Some(*bytes.get(at + 2..)?.first_chunk()?),
++        _ => None,
++    };
++    Some(ShapeLook {
++        low: Point { x: left, y: top },
++        high: Point {
++            x: right,
++            y: bottom,
++        },
++        rgba,
++    })
++}
++
++/// Bits written most significant first.
++struct Bits {
++    bytes: Vec<u8>,
++    /// Bits still free in the last byte.
++    free: u32,
++}
++
++impl Bits {
++    fn put(&mut self, value: u32, count: u32) {
++        for bit in (0..count).rev() {
++            if self.free == 0 {
++                self.bytes.push(0);
++                self.free = 8;
++            }
++            self.free -= 1;
++            if let Some(last) = self.bytes.last_mut() {
++                *last |= u8::from((value >> bit) & 1 == 1) << self.free;
++            }
++        }
++    }
++
++    fn signed(&mut self, value: i32, count: u32) {
++        self.put(value.cast_unsigned(), count);
++    }
++}
++
++/// The bits a signed field needs to hold every value.
++fn field_bits(values: &[i32]) -> u32 {
++    values
++        .iter()
++        .map(|&value| 33 - (value ^ (value >> 31)).leading_zeros())
++        .max()
++        .unwrap_or(1)
++}
++
++fn delta(from: Point, to: Point) -> Option<[i32; 2]> {
++    Some([to.x.checked_sub(from.x)?, to.y.checked_sub(from.y)?])
++}
++
++/// A `DefineShape3` body: `contours` filled with one solid colour, holes
++/// running the other way to the outer contours. Every edge carries the
++/// colour as fill style 0. `None` when a contour does not end where it
++/// starts, or a coordinate does not fit the record's fields.
++#[must_use]
++pub fn shape(id: u16, rgba: [u8; 4], contours: &[Contour]) -> Option<ShapeBody> {
++    if !contours.iter().all(Contour::closed) {
++        return None;
++    }
++    let points = || contours.iter().flat_map(Contour::points);
++    let bounds = [
++        points().map(|p| p.x).min().unwrap_or(0),
++        points().map(|p| p.x).max().unwrap_or(0),
++        points().map(|p| p.y).min().unwrap_or(0),
++        points().map(|p| p.y).max().unwrap_or(0),
++    ];
++    let mut bits = Bits {
++        bytes: id.to_le_bytes().to_vec(),
++        free: 0,
++    };
++    let count = field_bits(&bounds);
++    if count > WIDEST_FIELD_BITS {
++        return None;
++    }
++    bits.put(count, 5);
++    for value in bounds {
++        bits.signed(value, count);
++    }
++    // Byte-aligned from here: one solid fill style, no line styles, then
++    // one fill-index bit and no line-index bits.
++    bits.free = 0;
++    bits.bytes.extend([1, 0]);
++    bits.bytes.extend(rgba);
++    bits.bytes.extend([0, 0x10]);
++    for (index, contour) in contours.iter().enumerate() {
++        let first = index == 0;
++        bits.put(0, 1);
++        bits.put(
++            if first {
++                FILL_STYLE_0 | MOVE_TO
++            } else {
++                MOVE_TO
++            },
++            5,
++        );
++        let count = field_bits(&[contour.start.x, contour.start.y]);
++        bits.put(count, 5);
++        bits.signed(contour.start.x, count);
++        bits.signed(contour.start.y, count);
++        if first {
++            bits.put(1, 1);
++        }
++        let mut at = contour.start;
++        for edge in &contour.edges {
++            let (line, curve);
++            let (straight, deltas, to): (bool, &[i32], Point) = match *edge {
++                Edge::Line(to) => {
++                    line = delta(at, to)?;
++                    if line == [0, 0] {
++                        continue;
++                    }
++                    (true, &line, to)
++                }
++                Edge::Curve { control, to } => {
++                    let ([cx, cy], [x, y]) = (delta(at, control)?, delta(control, to)?);
++                    curve = [cx, cy, x, y];
++                    (false, &curve, to)
++                }
++            };
++            let count = field_bits(deltas).max(2);
++            if count > WIDEST_EDGE_BITS {
++                return None;
++            }
++            // An edge record: straight or curved, the deltas' width less
++            // two, and for a straight edge its general form (both deltas).
++            bits.put(if straight { 0b11 } else { 0b10 }, 2);
++            bits.put(count - 2, 4);
++            if straight {
++                bits.put(1, 1);
++            }
++            for &value in deltas {
++                bits.signed(value, count);
++            }
++            at = to;
++        }
++    }
++    // The end record: a non-edge record with no flags.
++    bits.put(0, 6);
++    Some(ShapeBody {
++        id,
++        bytes: bits.bytes,
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use std::collections::HashMap;
++
++    use super::{
++        Change, Contour, DEFINE_SHAPE_3, DEFINE_SPRITE, Depth, END, Edge, Movie, PLACE_OBJECT_2,
++        PLACE_OBJECT_3, Placement, Point, REMOVE_OBJECT_2, SHOW_FRAME, SYMBOL_CLASS, ShapeBody,
++        Sprite, Tag, names_movie, shape, tags,
++    };
++
++    fn tag(code: u16, body: &[u8]) -> Vec<u8> {
++        let mut bytes = ((code << 6) | u16::try_from(body.len()).unwrap())
++            .to_le_bytes()
++            .to_vec();
++        bytes.extend(body);
++        bytes
++    }
++
++    fn long_tag(code: u16, body: &[u8]) -> Vec<u8> {
++        let mut bytes = ((code << 6) | 0x3F).to_le_bytes().to_vec();
++        bytes.extend(u32::try_from(body.len()).unwrap().to_le_bytes());
++        bytes.extend(body);
++        bytes
++    }
++
++    /// A movie: the magic, a version, the length, a frame rectangle of
++    /// 11-bit fields (7 bytes), a rate and a frame count, then the tags.
++    fn movie(tags: &[Vec<u8>]) -> Vec<u8> {
++        let mut bytes = b"GFX\x0b\0\0\0\0".to_vec();
++        bytes.extend([11 << 3, 0, 0, 0, 0, 0, 0]);
++        bytes.extend([0, 30, 1, 0]);
++        bytes.extend(tags.concat());
++        let len = u32::try_from(bytes.len()).unwrap().to_le_bytes();
++        bytes[4..8].copy_from_slice(&len);
++        bytes
++    }
++
++    fn body(id: u16, bytes: &[u8]) -> ShapeBody {
++        ShapeBody {
++            id,
++            bytes: bytes.to_vec(),
++        }
++    }
++
++    fn point(x: i32, y: i32) -> Point {
++        Point { x, y }
++    }
++
++    fn lines(start: Point, to: &[Point]) -> Contour {
++        Contour {
++            start,
++            edges: to.iter().map(|&to| Edge::Line(to)).collect(),
++        }
++    }
++
++    /// The flags of each style change record of a written shape, decoded
++    /// apart from the writer: after the id, the bounds (`bounds_bytes` of
++    /// them) and 8 bytes of styles, records of one fill bit and no line
++    /// bits.
++    fn record_flags(body: &ShapeBody, bounds_bytes: usize) -> Vec<u32> {
++        let bytes = &body.bytes;
++        let mut at = (2 + bounds_bytes + 8) * 8;
++        let mut take = |count: usize| {
++            let mut value = 0;
++            for _ in 0..count {
++                value = (value << 1) | u32::from(bytes[at / 8] >> (7 - at % 8) & 1);
++                at += 1;
++            }
++            value
++        };
++        let mut found = Vec::new();
++        loop {
++            if take(1) == 0 {
++                let flags = take(5);
++                if flags == 0 {
++                    return found;
++                }
++                found.push(flags);
++                if flags & 1 != 0 {
++                    let width = take(5) as usize;
++                    take(2 * width);
++                }
++                take(usize::from(flags & 2 != 0) + usize::from(flags & 4 != 0));
++            } else if take(1) == 1 {
++                let width = take(4) as usize + 2;
++                let both = take(1) == 1;
++                take(if both { 2 * width } else { 1 + width });
++            } else {
++                let width = take(4) as usize + 2;
++                take(4 * width);
++            }
++        }
++    }
++
++    #[test]
++    fn tags_with_short_and_long_headers_are_listed_up_to_the_end_tag() {
++        let movie = movie(&[
++            tag(DEFINE_SPRITE, &[1, 2, 3, 4]),
++            long_tag(DEFINE_SHAPE_3, &[4, 5]),
++            tag(END, &[]),
++            tag(DEFINE_SPRITE, &[9]),
++        ]);
++
++        let parsed = Movie::parse(&movie).unwrap();
++
++        // The first tag starts after 8 header bytes, 7 of the rectangle and 4
++        // of the rate and the frame count.
++        assert_eq!(parsed.first, 19);
++        assert_eq!(
++            parsed.tags,
++            [
++                Tag {
++                    code: DEFINE_SPRITE,
++                    start: 19,
++                    body: 21..25
++                },
++                Tag {
++                    code: DEFINE_SHAPE_3,
++                    start: 25,
++                    body: 31..33
++                },
++                Tag {
++                    code: END,
++                    start: 33,
++                    body: 35..35
++                },
++            ]
++        );
++    }
++
++    #[test]
++    fn a_tag_past_its_range_is_refused() {
++        let bytes = tag(DEFINE_SPRITE, &[1, 2, 3]);
++
++        assert_eq!(tags(&bytes, 0..4), None);
++        assert_eq!(tags(&bytes, 0..1), None);
++        let huge = [0xFF, 0x09, 0xFF, 0xFF, 0xFF, 0xFF];
++        assert_eq!(tags(&huge, 0..huge.len()), None);
++    }
++
++    #[test]
++    fn bytes_that_are_no_movie_are_not_parsed() {
++        let good = movie(&[tag(END, &[])]);
++        let mut compressed = good.clone();
++        compressed[..3].copy_from_slice(b"CFX");
++        let mut wrong_length = good.clone();
++        wrong_length[4] += 1;
++
++        assert!(Movie::parse(&good).is_some());
++        assert!(Movie::parse(&compressed).is_none());
++        assert!(Movie::parse(&wrong_length).is_none());
++        assert!(Movie::parse(b"GFX").is_none());
++        assert!(Movie::parse(&[]).is_none());
++    }
++
++    #[test]
++    fn replacing_a_shape_keeps_every_other_tag_and_fixes_the_length() {
++        let sprite = tag(DEFINE_SPRITE, &[1, 0, 1, 0]);
++        let kept = tag(DEFINE_SHAPE_3, &[8, 0, 0xAA]);
++        let original = movie(&[
++            sprite.clone(),
++            tag(DEFINE_SHAPE_3, &[7, 0, 0xAA]),
++            kept.clone(),
++            tag(END, &[]),
++        ]);
++        let new = [7, 0, 1, 2, 3, 4, 5];
++
++        let replaced = Movie::parse(&original)
++            .unwrap()
++            .replace_shapes(&[body(7, &new)])
++            .unwrap();
++
++        let expected = movie(&[sprite, long_tag(DEFINE_SHAPE_3, &new), kept, tag(END, &[])]);
++        assert_eq!(replaced, expected);
++    }
++
++    #[test]
++    fn a_body_that_names_no_shape_once_is_refused() {
++        let twice = movie(&[
++            tag(DEFINE_SHAPE_3, &[7, 0]),
++            tag(DEFINE_SHAPE_3, &[7, 0]),
++            tag(END, &[]),
++        ]);
++        let once = movie(&[tag(DEFINE_SHAPE_3, &[7, 0]), tag(END, &[])]);
++
++        let twice = Movie::parse(&twice).unwrap();
++        let once = Movie::parse(&once).unwrap();
++
++        assert_eq!(twice.shape_counts(), &HashMap::from([(7, 2)]));
++        assert_eq!(twice.replace_shapes(&[body(7, &[7, 0])]), None);
++        assert_eq!(once.replace_shapes(&[body(8, &[8, 0])]), None);
++        assert_eq!(
++            once.replace_shapes(&[body(7, &[7, 0, 1]), body(7, &[7, 0, 2])]),
++            None
++        );
++    }
++
++    #[test]
++    fn a_shape_gives_its_bounds_and_solid_colour() {
++        let point = |x, y| Point { x, y };
++        let outline = Contour {
++            start: point(-40, 10),
++            edges: [point(300, 10), point(300, 700), point(-40, 10)]
++                .map(Edge::Line)
++                .to_vec(),
++        };
++        let written = shape(7, [1, 2, 3, 4], &[outline]).unwrap();
++        // A gradient fill (type 0x10) has no one colour; a long count is
++        // read past.
++        let gradient = [&[8, 0, 0x08, 0][..], &[0xFF, 1, 0, 0x10]].concat();
++        let long = [&[9, 0, 0x08, 0][..], &[0xFF, 1, 0, 0, 9, 8, 7, 6]].concat();
++        let movie = movie(&[
++            long_tag(DEFINE_SHAPE_3, &written.bytes),
++            tag(DEFINE_SHAPE_3, &gradient),
++            tag(DEFINE_SHAPE_3, &long),
++            tag(END, &[]),
++        ]);
++
++        let parsed = Movie::parse(&movie).unwrap();
++
++        let look = parsed.shape_look(7).unwrap();
++        assert_eq!((look.low, look.high), (point(-40, 10), point(300, 700)));
++        assert_eq!(look.rgba, Some([1, 2, 3, 4]));
++        assert_eq!(parsed.shape_look(8).unwrap().rgba, None);
++        assert_eq!(parsed.shape_look(9).unwrap().rgba, Some([9, 8, 7, 6]));
++        assert_eq!(parsed.shape_look(10), None);
++    }
++
++    #[test]
++    fn a_shape_tag_too_short_for_an_id_names_no_shape() {
++        // The empty shape's id would otherwise be read from the next tag's
++        // header, which reads as 7.
++        let movie = movie(&[tag(DEFINE_SHAPE_3, &[]), tag(END, &[0; 7])]);
++
++        let parsed = Movie::parse(&movie).unwrap();
++
++        assert!(parsed.shape_counts().is_empty());
++        assert_eq!(parsed.replace_shapes(&[body(7, &[7, 0])]), None);
++    }
++
++    #[test]
++    fn a_sprite_lists_what_each_placement_does_frame_by_frame() {
++        let own = [
++            // Places character 0x0102 at depth 1, with a matrix.
++            tag(PLACE_OBJECT_2, &[0b110, 1, 0, 2, 1, 0]),
++            // Replaces the character at depth 1 with 0x0003.
++            tag(PLACE_OBJECT_2, &[0b011, 1, 0, 3, 0]),
++            // Places character 9 at depth 2 as a mask.
++            tag(PLACE_OBJECT_2, &[0x46, 2, 0, 9, 0]),
++            tag(SHOW_FRAME, &[]),
++            // Moves the character at depth 1.
++            tag(PLACE_OBJECT_2, &[0b101, 1, 0, 0]),
++            tag(REMOVE_OBJECT_2, &[1, 0]),
++            tag(PLACE_OBJECT_3, &[0, 0, 4, 0]),
++            tag(END, &[]),
++        ]
++        .concat();
++        let sprite = [&[5, 0, 2, 0][..], &own].concat();
++        let movie = movie(&[tag(DEFINE_SPRITE, &sprite), tag(END, &[])]);
++
++        let sprites = Movie::parse(&movie).unwrap().sprites();
++
++        let at = |frame, depth, change| Placement {
++            frame,
++            depth: Depth(depth),
++            change,
++        };
++        assert_eq!(
++            sprites,
++            Some(vec![Sprite {
++                id: 5,
++                placements: vec![
++                    at(0, 1, Change::Place(0x0102)),
++                    at(0, 1, Change::Replace(3)),
++                    at(0, 2, Change::Mask(9)),
++                    at(1, 1, Change::Modify),
++                    at(1, 1, Change::Remove),
++                    at(1, 4, Change::Unread),
++                ],
++            }])
++        );
++    }
++
++    #[test]
++    fn a_placement_too_short_for_its_fields_is_refused() {
++        // Names a character, but its body ends after the depth.
++        let own = [tag(PLACE_OBJECT_2, &[0b10, 1, 0]), tag(END, &[])].concat();
++        let sprite = [&[5, 0, 1, 0][..], &own].concat();
++        let movie = movie(&[
++            tag(DEFINE_SPRITE, &sprite),
++            tag(PLACE_OBJECT_2, &[0b10, 1]),
++            tag(END, &[]),
++        ]);
++
++        let parsed = Movie::parse(&movie).unwrap();
++
++        assert_eq!(parsed.sprites(), None);
++        assert_eq!(parsed.timeline(), None);
++    }
++
++    #[test]
++    fn classes_are_read_name_by_name_and_a_cut_table_is_refused() {
++        let table = [&[2, 0, 5, 0][..], b"first\0", &[6, 0], b"second\0"].concat();
++        let good = movie(&[tag(SYMBOL_CLASS, &table), tag(END, &[])]);
++        let cut = movie(&[tag(SYMBOL_CLASS, &table[..table.len() - 1]), tag(END, &[])]);
++
++        assert_eq!(
++            Movie::parse(&good).unwrap().classes(),
++            Some(vec![(5, &b"first"[..]), (6, &b"second"[..])])
++        );
++        assert_eq!(Movie::parse(&cut).unwrap().classes(), None);
++    }
++
++    #[test]
++    fn a_clockwise_triangle_is_filled_with_style_zero() {
++        let triangle = lines(point(0, 0), &[point(20, 0), point(0, 20), point(0, 0)]);
++
++        let body = shape(7, [0xFF; 4], &[triangle]).unwrap();
++
++        assert_eq!(body.id, 7);
++        assert_eq!(
++            body.bytes,
++            [
++                0x07, 0x00, // the id
++                0x30, 0x0A, 0x00, 0xA0, // bounds 0..20 by 0..20 in 6-bit fields
++                0x01, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0x00,
++                0x10, // one solid fill, one fill bit
++                0x0C, 0x27, 0x4A, 0x80, 0x69, 0xB1, 0x4D, 0x20, 0x58,
++                0x00, // move, three lines, end
++            ]
++        );
++    }
++
++    #[test]
++    fn a_curve_is_written_as_a_control_and_an_anchor_delta() {
++        let leaf = Contour {
++            start: point(10, 10),
++            edges: vec![
++                Edge::Curve {
++                    control: point(30, 10),
++                    to: point(30, 30),
++                },
++                Edge::Line(point(10, 10)),
++            ],
++        };
++
++        let body = shape(1, [0, 0, 0, 0xFF], &[leaf]).unwrap();
++
++        assert_eq!(
++            body.bytes,
++            [
++                0x01, 0x00, // the id
++                0x31, 0x4F, 0x14, 0xF0, // bounds 10..30 by 10..30 in 6-bit fields
++                0x01, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x00,
++                0x10, // one solid fill, one fill bit
++                0x0C, 0xAA, 0x56, 0x45, 0x00, 0x01, 0x4D, 0x36, 0x58,
++                0x00, // move, a curve, a line, end
++            ]
++        );
++    }
++
++    #[test]
++    fn only_the_first_contour_sets_the_fill_and_every_contour_moves() {
++        let triangle = lines(point(0, 0), &[point(0, 20), point(20, 0), point(0, 0)]);
++        let outer = lines(
++            point(0, 0),
++            &[point(0, 40), point(40, 40), point(40, 0), point(0, 0)],
++        );
++        let hole = lines(
++            point(10, 10),
++            &[point(30, 10), point(30, 30), point(10, 30), point(10, 10)],
++        );
++
++        let triangle = shape(1, [0; 4], &[triangle]).unwrap();
++        let ring = shape(2, [0; 4], &[hole, outer]).unwrap();
++
++        // Bounds of 6-bit fields take 4 bytes, of 7-bit fields 5.
++        assert_eq!(record_flags(&triangle, 4), [0b00011]);
++        assert_eq!(record_flags(&ring, 5), [0b00011, 0b00001]);
++    }
++
++    #[test]
++    fn a_movie_with_a_button_says_so() {
++        let plain = movie(&[tag(END, &[])]);
++        let with_button = movie(&[tag(34, &[1, 0, 0, 0, 0, 0]), tag(END, &[])]);
++
++        assert!(!Movie::parse(&plain).unwrap().defines_buttons());
++        assert!(Movie::parse(&with_button).unwrap().defines_buttons());
++    }
++
++    #[test]
++    fn an_outline_moves_into_other_points() {
++        let contour = lines(point(1, 2), &[point(3, 4), point(1, 2)]);
++
++        let moved = contour.map(|p| [f64::from(p.x) / 2.0, f64::from(p.y)]);
++
++        assert_eq!(moved.start, [0.5, 2.0]);
++        assert_eq!(
++            moved.edges,
++            [Edge::Line([1.5, 4.0]), Edge::Line([0.5, 2.0])]
++        );
++        assert_eq!(
++            moved.points().collect::<Vec<_>>(),
++            [[0.5, 2.0], [1.5, 4.0], [1.5, 4.0], [0.5, 2.0], [0.5, 2.0]]
++        );
++    }
++
++    #[test]
++    fn a_shape_without_contours_is_empty() {
++        let body = shape(0x0102, [0, 0, 0, 0xFF], &[]).unwrap();
++
++        assert_eq!(
++            body.bytes,
++            [
++                0x02, 0x01, 0x08, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x10, 0x00
++            ]
++        );
++    }
++
++    #[test]
++    fn an_edge_too_long_for_its_record_is_refused() {
++        let long = lines(point(0, 0), &[point(1 << 16, 0), point(0, 0)]);
++        let far = lines(
++            point(i32::MAX, 0),
++            &[point(i32::MIN, 0), point(i32::MAX, 0)],
++        );
++
++        assert_eq!(shape(1, [0; 4], &[long]), None);
++        assert_eq!(shape(1, [0; 4], &[far]), None);
++    }
++
++    #[test]
++    fn a_contour_that_does_not_end_where_it_starts_is_refused() {
++        let open = lines(point(0, 0), &[point(20, 0), point(0, 20)]);
++        let empty = lines(point(0, 0), &[]);
++
++        assert_eq!(shape(1, [0; 4], &[open]), None);
++        assert_eq!(shape(1, [0; 4], &[empty]), None);
++    }
++
++    #[test]
++    fn a_header_names_a_movie_of_its_own_length() {
++        let header = *b"GFX\x0b\x20\0\0\0";
++
++        assert!(names_movie(&header, 32));
++        assert!(!names_movie(&header, 31));
++        assert!(!names_movie(b"CFX\x0b\x20\0\0\0", 32));
++    }
++}
+diff --git a/crates/victory-formats/src/lib.rs b/crates/victory-formats/src/lib.rs
+index f3641779fe4580d3ce3232dc26e985e26a95d392..acf2c44465a285660e255eaade3da73880139f82 100644
+--- a/crates/victory-formats/src/lib.rs
++++ b/crates/victory-formats/src/lib.rs
+@@ -6,5 +6,6 @@
+ //! hardware decompression.
+ 
+ pub mod bcpack;
++pub mod gfx;
+ pub mod texture;
+ pub mod xma;
+diff --git a/crates/victory-game/Cargo.toml b/crates/victory-game/Cargo.toml
+index 92170b42fd1b55d3486ef5853c1a423b6c67e86d..fe475e59d59ce506a90be27b420230e9d851aaea 100644
+--- a/crates/victory-game/Cargo.toml
++++ b/crates/victory-game/Cargo.toml
+@@ -10,6 +10,13 @@ publish.workspace = true
+ [dependencies]
+ memchr.workspace = true
+ zlib-rs.workspace = true
++victory-formats.workspace = true
++
++[target.'cfg(windows)'.dependencies]
++anyhow.workspace = true
++tracing.workspace = true
++victory-loader.workspace = true
++windows-sys = { workspace = true, features = ["Win32_System_Diagnostics_Debug", "Win32_System_Memory"] }
+ 
+ [lints]
+ workspace = true
+diff --git a/crates/victory-game/src/lib.rs b/crates/victory-game/src/lib.rs
+index 509fcbc7f3900c9796abaa7c3229010a4ed6d946..040e3c524433873551193a59328ca94899598a5f 100644
+--- a/crates/victory-game/src/lib.rs
++++ b/crates/victory-game/src/lib.rs
+@@ -2,7 +2,11 @@
+ //! identities, and the hooks we place in its code (located by per-build
+ //! offsets or byte-pattern signatures).
+ 
++#[cfg(any(windows, test))]
++mod prompts;
+ pub mod sgd5;
++#[cfg(windows)]
++pub use prompts::hook as playstation_prompts;
+ 
+ /// A specific build of the title executable we know how to run.
+ #[derive(Debug, Clone, Copy)]
+@@ -11,10 +15,21 @@ pub struct KnownBuild {
+     pub label: &'static str,
+     /// BLAKE3 of the original executable, hex.
+     pub blake3: &'static str,
++    #[cfg(windows)]
++    playstation_prompts: prompts::HookOffsets,
+ }
+ 
+-/// Builds we support. Empty until the executable is available.
+-pub(crate) const KNOWN_BUILDS: &[KnownBuild] = &[];
++/// Builds with known executable identities and title-specific offsets.
++pub(crate) const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
++    label: "Xbox Series master",
++    blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
++    // Movie loader offsets for this build, from Darner's PlayStation prompt port.
++    #[cfg(windows)]
++    playstation_prompts: prompts::HookOffsets {
++        movie_address_builder: 0x62f_3388,
++        string_assign: 0xeb_ba60,
++    },
++}];
+ 
+ /// Looks up a build by the BLAKE3 hash of its executable.
+ pub fn identify(blake3_hex: &str) -> Option<&'static KnownBuild> {
+diff --git a/crates/victory-game/src/prompts.rs b/crates/victory-game/src/prompts.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..720626ddb713e781ab4e0c09f39254bf73607a95
+--- /dev/null
++++ b/crates/victory-game/src/prompts.rs
+@@ -0,0 +1,354 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Ported to VIctory-xmem on 2026-12-04 from tyr0nsur/Darner.
++// Source revision: e3dc83a1d3b8fd16de2302d496d4cb11b25bc38f.
++// crates/darner-game/src/prompts.rs
++// Keeps the movie recognition and PlayStation controls used by this port.
++
++//! Redraws the title's controller prompt movie with PlayStation symbols.
++
++use std::collections::{HashMap, HashSet};
++
++use victory_formats::gfx::{Change, Contour, Depth, Movie, Placement, Sprite};
++
++#[cfg(windows)]
++pub mod hook;
++mod playstation;
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum PadControl {
++    A,
++    B,
++    X,
++    Y,
++    Up,
++    Down,
++    Left,
++    Right,
++    LeftStick,
++    RightStick,
++    LeftStickUp,
++    LeftStickDown,
++    LeftStickLeft,
++    LeftStickRight,
++    RightStickUp,
++    RightStickDown,
++    RightStickLeft,
++    RightStickRight,
++    LeftShoulder,
++    RightShoulder,
++    LeftTrigger,
++    RightTrigger,
++    Menu,
++    View,
++}
++
++#[cfg(windows)]
++#[derive(Debug, Clone, Copy)]
++pub(crate) struct HookOffsets {
++    pub movie_address_builder: u32,
++    pub string_assign: u32,
++}
++
++/// The icon numbers and the gamepad controls each one pictures: the
++/// numbers in the class names of the icon movie's sprites (Series 1.0.2.1),
++/// matched to the pictures the title's own icons show.
++const ICONS: &[(u32, &[PadControl])] = {
++    use PadControl as C;
++    const LEFT: &[PadControl] = &[
++        C::LeftStickUp,
++        C::LeftStickLeft,
++        C::LeftStickDown,
++        C::LeftStickRight,
++    ];
++    const RIGHT: &[PadControl] = &[
++        C::RightStickUp,
++        C::RightStickLeft,
++        C::RightStickDown,
++        C::RightStickRight,
++    ];
++    const PAD: &[PadControl] = &[C::Up, C::Down, C::Left, C::Right];
++    &[
++        (4, &[C::Up]),
++        (5, &[C::Down]),
++        (6, &[C::Left]),
++        (7, &[C::Right]),
++        (8, PAD),
++        (9, PAD),
++        (10, &[C::Up, C::Down]),
++        (11, &[C::Left, C::Right]),
++        (12, &[C::LeftStickUp]),
++        (13, &[C::LeftStickDown]),
++        (14, &[C::LeftStickLeft]),
++        (15, &[C::LeftStickRight]),
++        (16, &[C::LeftStick]),
++        (17, LEFT),
++        (18, &[C::LeftStickUp, C::LeftStickDown]),
++        (19, &[C::LeftStickLeft, C::LeftStickRight]),
++        (20, LEFT),
++        (21, &[C::RightStickUp]),
++        (22, &[C::RightStickDown]),
++        (23, &[C::RightStickLeft]),
++        (24, &[C::RightStickRight]),
++        (25, &[C::RightStick]),
++        (26, RIGHT),
++        (27, &[C::RightStickUp, C::RightStickDown]),
++        (28, &[C::RightStickLeft, C::RightStickRight]),
++        (29, RIGHT),
++        (30, &[C::A]),
++        (31, &[C::B]),
++        (32, &[C::X]),
++        (33, &[C::Y]),
++        (34, &[C::LeftShoulder]),
++        (35, &[C::LeftTrigger]),
++        (36, &[C::RightShoulder]),
++        (37, &[C::RightTrigger]),
++        (38, &[C::Menu]),
++        (39, &[C::View]),
++        (58, LEFT),
++        (59, RIGHT),
++    ]
++};
++
++/// A movie with fewer icons than this is not the icon movie.
++const FEWEST_ICONS: usize = 20;
++/// Controls whose icons the icon movie has besides.
++const FACE_BUTTONS: [PadControl; 4] = [PadControl::A, PadControl::B, PadControl::X, PadControl::Y];
++
++/// One icon cell: 64 pixels of 20 twips, the size of the title's own icon
++/// pictures (Series 1.0.2.1).
++const CELL_TWIPS: i32 = 1280;
++/// A glyph position in ems, with y up from the baseline.
++type EmPoint = [f64; 2];
++
++#[derive(Clone, Debug, PartialEq)]
++struct Glyph {
++    contours: Vec<Contour<EmPoint>>,
++    advance_ems: f64,
++}
++
++/// The icon number a class name ends in, after its last `_`.
++fn icon_number(name: &[u8]) -> Option<u32> {
++    let digits = name.get(name.iter().rposition(|&byte| byte == b'_')? + 1..)?;
++    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
++        return None;
++    }
++    std::str::from_utf8(digits).ok()?.parse().ok()
++}
++
++/// The shapes a sprite places, back to front, when it is one still frame of
++/// placements; `None` when it changes over time or masks.
++fn still_shapes(sprite: &Sprite) -> Option<Vec<u16>> {
++    let mut placed: Vec<(Depth, u16)> = sprite
++        .placements
++        .iter()
++        .map(|placement| match placement.change {
++            Change::Place(character) if placement.frame == 0 => Some((placement.depth, character)),
++            Change::Place(_)
++            | Change::Mask(_)
++            | Change::Replace(_)
++            | Change::Modify
++            | Change::Remove
++            | Change::Unread => None,
++        })
++        .collect::<Option<_>>()?;
++    placed.sort_unstable();
++    if placed.windows(2).any(|pair| pair[0].0 == pair[1].0) {
++        return None;
++    }
++    Some(placed.into_iter().map(|(_, shape)| shape).collect())
++}
++
++/// The controls an icon number pictures.
++fn controls(number: u32) -> Option<&'static [PadControl]> {
++    ICONS
++        .iter()
++        .find(|(known, _)| *known == number)
++        .map(|(_, controls)| *controls)
++}
++
++/// How many times each character is placed, anywhere in a movie. `None`
++/// when a placement does not say what it places.
++fn uses(sprites: &[Sprite], timeline: &[Placement]) -> Option<HashMap<u16, u32>> {
++    let mut uses = HashMap::new();
++    let placements = sprites
++        .iter()
++        .flat_map(|sprite| &sprite.placements)
++        .chain(timeline);
++    for placement in placements {
++        match placement.change {
++            Change::Place(character) | Change::Mask(character) | Change::Replace(character) => {
++                *uses.entry(character).or_insert(0) += 1;
++            }
++            Change::Modify | Change::Remove => {}
++            Change::Unread => return None,
++        }
++    }
++    Some(uses)
++}
++
++/// Why a movie was not redrawn.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Refusal {
++    /// It is not the icon movie.
++    NotIconMovie,
++    /// It is the icon movie, but it places something this module cannot read.
++    Unreadable,
++    /// It is the icon movie, but no icon of it could be drawn: a glyph is
++    /// missing, or a shape is drawn elsewhere too.
++    NothingDrawn,
++}
++
++/// The icon movie, read: the movie, and each icon that may be drawn anew,
++/// as its number and its shapes back to front. An icon is left out when a
++/// shape of it is drawn elsewhere too, or is not one shape this module
++/// writes.
++struct Icons<'a> {
++    movie: Movie<'a>,
++    icons: Vec<(u32, Vec<u16>)>,
++}
++
++/// Reads `movie` as the icon movie.
++fn read_icons(movie: &[u8]) -> Result<Icons<'_>, Refusal> {
++    let movie = Movie::parse(movie).ok_or(Refusal::NotIconMovie)?;
++    // The class table first: it alone tells most movies apart. The first
++    // class of each known number names that icon's sprite.
++    let mut numbers = HashSet::new();
++    let mut wanted: HashMap<u16, u32> = HashMap::new();
++    for (sprite, name) in movie.classes().ok_or(Refusal::NotIconMovie)? {
++        let Some(number) = icon_number(name).filter(|&n| controls(n).is_some()) else {
++            continue;
++        };
++        if numbers.insert(number) {
++            wanted.entry(sprite).or_insert(number);
++        }
++    }
++    let has_icon = |button: PadControl| {
++        ICONS
++            .iter()
++            .any(|&(number, controls)| controls == [button] && numbers.contains(&number))
++    };
++    if numbers.len() < FEWEST_ICONS || !FACE_BUTTONS.into_iter().all(has_icon) {
++        return Err(Refusal::NotIconMovie);
++    }
++    if movie.defines_buttons() {
++        return Err(Refusal::Unreadable);
++    }
++    let sprites = movie.sprites().ok_or(Refusal::Unreadable)?;
++    let timeline = movie.timeline().ok_or(Refusal::Unreadable)?;
++    let uses = uses(&sprites, &timeline).ok_or(Refusal::Unreadable)?;
++    let mut icons: Vec<(u32, Vec<u16>)> = sprites
++        .iter()
++        .filter_map(|sprite| Some((wanted.remove(&sprite.id)?, still_shapes(sprite)?)))
++        .collect();
++    if icons.iter().filter(|(_, shapes)| shapes.len() >= 2).count() < FEWEST_ICONS {
++        return Err(Refusal::NotIconMovie);
++    }
++    let definitions = movie.shape_counts();
++    icons.retain(|(_, shapes)| {
++        shapes
++            .iter()
++            .all(|shape| uses.get(shape) == Some(&1) && definitions.get(shape) == Some(&1))
++    });
++    Ok(Icons { movie, icons })
++}
++
++#[cfg(test)]
++pub(super) mod fixtures {
++    use super::ICONS;
++
++    const END: u16 = 0;
++    const PLACE_OBJECT_2: u16 = 26;
++    const DEFINE_SHAPE_3: u16 = 32;
++    const DEFINE_SPRITE: u16 = 39;
++    const SYMBOL_CLASS: u16 = 76;
++
++    /// The first sprite id the fixtures give.
++    const FIRST_SPRITE: u16 = 60_000;
++
++    fn tag(code: u16, body: &[u8]) -> Vec<u8> {
++        let mut bytes = ((code << 6) | 0x3F).to_le_bytes().to_vec();
++        bytes.extend(u32::try_from(body.len()).unwrap().to_le_bytes());
++        bytes.extend(body);
++        bytes
++    }
++
++    /// A placement of `shape` at `depth`, with a matrix.
++    fn place(depth: u16, shape: u16) -> Vec<u8> {
++        let mut body = vec![0b110];
++        body.extend(depth.to_le_bytes());
++        body.extend(shape.to_le_bytes());
++        tag(PLACE_OBJECT_2, &body)
++    }
++
++    /// The body a hand-built movie gives the shape `id`.
++    fn picture(id: u16) -> Vec<u8> {
++        [id.to_le_bytes(), [0xAB, 0xCD]].concat()
++    }
++
++    /// A movie of `shapes`, then sprites of their own tags, then a class
++    /// table naming characters.
++    fn movie(
++        shapes: &[u16],
++        sprites: &[(u16, Vec<Vec<u8>>)],
++        classes: &[(u16, String)],
++    ) -> Vec<u8> {
++        let mut bytes = b"GFX\x0b\0\0\0\0\0\0\x1e\x01\0".to_vec();
++        for &shape in shapes {
++            bytes.extend(tag(DEFINE_SHAPE_3, &picture(shape)));
++        }
++        for (id, own) in sprites {
++            let mut body = [id.to_le_bytes(), [0, 0]].concat();
++            body.extend(own.concat());
++            body.extend(tag(END, &[]));
++            bytes.extend(tag(DEFINE_SPRITE, &body));
++        }
++        let mut table = u16::try_from(classes.len()).unwrap().to_le_bytes().to_vec();
++        for (id, name) in classes {
++            table.extend(id.to_le_bytes());
++            table.extend(name.bytes());
++            table.push(0);
++        }
++        bytes.extend(tag(SYMBOL_CLASS, &table));
++        bytes.extend(tag(END, &[]));
++        let len = u32::try_from(bytes.len()).unwrap().to_le_bytes();
++        bytes[4..8].copy_from_slice(&len);
++        bytes
++    }
++
++    /// Every known icon with three shapes of its own, placed back to
++    /// front: 100 times its number, and the two after it.
++    pub(super) fn known_icons() -> Vec<(u32, Vec<u16>)> {
++        ICONS
++            .iter()
++            .map(|&(number, _)| {
++                let first = 100 * u16::try_from(number).unwrap();
++                (number, vec![first, first + 1, first + 2])
++            })
++            .collect()
++    }
++
++    /// A fixture with one sprite per icon, placing its shapes in order.
++    pub(super) fn icon_movie(icons: &[(u32, Vec<u16>)]) -> Vec<u8> {
++        let mut shapes: Vec<u16> = icons
++            .iter()
++            .flat_map(|(_, shapes)| shapes.clone())
++            .collect();
++        shapes.sort_unstable();
++        shapes.dedup();
++        let sprite = |index: usize| FIRST_SPRITE + u16::try_from(index).unwrap();
++        let sprites: Vec<_> = icons
++            .iter()
++            .enumerate()
++            .map(|(index, (_, shapes))| {
++                let placed = (1..).zip(shapes).map(|(depth, &shape)| place(depth, shape));
++                (sprite(index), placed.collect())
++            })
++            .collect();
++        let classes: Vec<_> = icons
++            .iter()
++            .enumerate()
++            .map(|(index, (number, _))| (sprite(index), format!("icon_{number}")))
++            .collect();
++        movie(&shapes, &sprites, &classes)
++    }
++}
+diff --git a/crates/victory-game/src/prompts/hook.rs b/crates/victory-game/src/prompts/hook.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e96e6a076d43be8dcbe4cf9d07c81392d1419432
+--- /dev/null
++++ b/crates/victory-game/src/prompts/hook.rs
+@@ -0,0 +1,735 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Ported to VIctory-xmem on 2026-12-04 from tyr0nsur/Darner.
++// Source revision: e3dc83a1d3b8fd16de2302d496d4cb11b25bc38f.
++// crates/darner-game/src/prompts/hook.rs
++// Uses the VIctory-xmem loader and installs only the PlayStation style.
++
++//! Hands the redrawn icon movie to the title.
++//!
++//! The UI runtime asks one title function, through a pointer, for the address
++//! of every movie it loads. [`install`] puts [`movie_address`] in that
++//! pointer. The streaming store hands a movie over as an address in memory;
++//! when that movie is the icon movie, a redrawn copy is kept. A movie that
++//! later loads the icon movie by name is answered with the copy's address;
++//! one that asks while the copy is still being drawn gets the original.
++//! Nothing else about a request changes.
++
++use std::ffi::{CString, c_char, c_void};
++use std::mem::offset_of;
++use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
++use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
++
++use anyhow::{Context, Result, ensure};
++use victory_formats::gfx;
++use victory_loader::LoadedImage;
++use windows_sys::Win32::System::Diagnostics::Debug::{IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ};
++use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
++
++use super::playstation::{label_glyph, playstation};
++use super::{HookOffsets, Refusal};
++
++/// The size of the buffer a string's text is read into: text of 511 bytes
++/// and its NUL at most.
++const TEXT_BUFFER_BYTES: usize = 512;
++/// The largest movie copied: the icon movie is 28 KB (Series 1.0.2.1), and
++/// a larger one costs a copy and a parse on the loading thread for nothing.
++const LARGEST_MOVIE_BYTES: usize = 256 << 10;
++/// The most distinct icon movies redrawn in one run; the title has one.
++const MOST_DRAWN: usize = 8;
++/// The most places in the store remembered at once; the oldest go first.
++const MOST_STORED: usize = 64;
++/// A UI runtime string is a pointer to a block, with flags in these bits
++/// (seen in the strings the title passes, Series 1.0.2.1).
++const STRING_FLAG_MASK: usize = 3;
++/// Where the text starts in a string's block, after a size and a count
++/// (seen there too).
++const STRING_TEXT_OFFSET_BYTES: usize = 12;
++
++/// A UI runtime string: a pointer to a block, with flags in its low bits.
++#[repr(transparent)]
++#[derive(Clone, Copy, Debug)]
++struct UiString(usize);
++
++/// The start of what the UI runtime passes to describe the movie it wants:
++/// the kind of request and the movie's name. The parent's path follows, and
++/// is not read.
++#[repr(C)]
++struct Location {
++    kind: u32,
++    name: UiString,
++}
++
++const _: () = assert!(offset_of!(Location, kind) == 0 && offset_of!(Location, name) == 8);
++
++/// The requests the hook acts on, by the kind the record names (seen in the
++/// title's requests while its first screen loads, Series 1.0.2.1).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Request {
++    /// Kind 0: the streaming store has just read the movie into memory.
++    HandedOver,
++    /// Kind 3: a movie loads another movie by name.
++    LoadedByAMovie,
++}
++
++impl TryFrom<u32> for Request {
++    type Error = u32;
++
++    fn try_from(kind: u32) -> Result<Self, u32> {
++        match kind {
++            0 => Ok(Self::HandedOver),
++            3 => Ok(Self::LoadedByAMovie),
++            other => Err(other),
++        }
++    }
++}
++
++type BuildAddress = unsafe extern "system" fn(*mut c_void, *mut UiString, *const Location);
++type AssignString = unsafe extern "system" fn(*mut UiString, *const c_char);
++
++/// The title's own functions, set once before the pointer is replaced.
++struct Title {
++    build_address: BuildAddress,
++    assign_string: AssignString,
++}
++
++static TITLE: OnceLock<Title> = OnceLock::new();
++
++/// Whether a movie has been answered with a copy yet, so that the first
++/// answer is logged.
++static SERVED: AtomicBool = AtomicBool::new(false);
++
++/// Warnings logged once each, however often their cause comes back.
++#[derive(Clone, Copy, Debug)]
++enum Warning {
++    Unreadable,
++    NothingDrawn,
++    TooManyMovies,
++}
++
++static WARNED: AtomicU8 = AtomicU8::new(0);
++
++fn warn_once(warning: Warning) {
++    let bit = 1 << warning as u8;
++    if WARNED.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
++        tracing::warn!(
++            ?warning,
++            "prompts: the icon movie keeps its gamepad pictures"
++        );
++    }
++}
++
++/// A movie the store handed over and our redrawn copy of it.
++struct Drawn {
++    original: Box<[u8]>,
++    redrawn: &'static [u8],
++}
++
++/// Where the store keeps a movie we have a redrawn copy of.
++struct Stored {
++    tag: String,
++    address: usize,
++    len: usize,
++    redrawn: &'static [u8],
++}
++
++/// The redrawn movies, one per distinct original; icon movies that could
++/// not be redrawn; and where the store keeps each original. A redrawn movie
++/// is never freed: the title may read it for as long as it runs.
++struct Kept {
++    drawn: Vec<Drawn>,
++    refused: Vec<Box<[u8]>>,
++    stored: Vec<Stored>,
++}
++
++/// Held only to look up or change an entry: never across a call into the
++/// title, a redraw or a log line.
++static KEPT: Mutex<Kept> = Mutex::new(Kept {
++    drawn: Vec::new(),
++    refused: Vec::new(),
++    stored: Vec::new(),
++});
++
++fn kept() -> MutexGuard<'static, Kept> {
++    KEPT.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++/// Places the PlayStation prompt hook only when requested and the original
++/// executable matches a build whose offsets are known.
++///
++/// # Safety
++///
++/// The build identity comes from the original executable of this mapped
++/// image, and no title thread runs yet.
++pub unsafe fn apply_asked(image: &LoadedImage, build: Option<&crate::KnownBuild>) {
++    let Ok(setting) = std::env::var("VICTORY_PROMPTS") else {
++        return;
++    };
++    let setting = setting.trim();
++    if setting.is_empty() || setting.eq_ignore_ascii_case("xbox") {
++        return;
++    }
++    if !setting.eq_ignore_ascii_case("playstation") {
++        eprintln!("prompts: expected VICTORY_PROMPTS=xbox or playstation, got {setting:?}");
++        return;
++    }
++    let Some(build) = build else {
++        eprintln!("prompts: PlayStation symbols unavailable for this executable build");
++        return;
++    };
++    // SAFETY: the build matches the mapped image and the caller invokes this
++    // before starting title threads.
++    match unsafe { install(image, build.playstation_prompts) } {
++        Ok(()) => println!("prompts        PlayStation symbols: hook placed"),
++        Err(error) => eprintln!("prompts: PlayStation hook unavailable ({error:#})"),
++    }
++}
++
++/// True when the whole range is inside a mapped section with the expected
++/// permissions. The pointer slot is readable data, and both targets are code.
++fn section_contains(image: &LoadedImage, rva: u32, len: u32, code: bool) -> bool {
++    let Some(end) = rva
++        .checked_add(len)
++        .filter(|&end| end <= image.info().size_of_image)
++    else {
++        return false;
++    };
++    let flags = IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ;
++    let expected = if code { flags } else { IMAGE_SCN_MEM_READ };
++    image.info().sections.iter().any(|section| {
++        rva >= section.rva
++            && section
++                .rva
++                .checked_add(section.virtual_size)
++                .is_some_and(|limit| end <= limit)
++            && section.characteristics & flags == expected
++    })
++}
++
++/// # Safety
++///
++/// The offsets are for this image and no title thread is running.
++unsafe fn install(image: &LoadedImage, offsets: HookOffsets) -> Result<()> {
++    let slot_rva = offsets.movie_address_builder;
++    ensure!(
++        slot_rva.is_multiple_of(8) && section_contains(image, slot_rva, 8, false),
++        "movie address slot is not aligned readable data"
++    );
++    ensure!(
++        section_contains(image, offsets.string_assign, 1, true),
++        "string assignment is outside executable code"
++    );
++    let base = image.base();
++    let slot = (base + slot_rva as usize) as *mut usize;
++    // SAFETY: the aligned slot is in readable mapped data and the title has
++    // not started.
++    let build_address = unsafe { slot.read_volatile() };
++    let builder_rva = build_address
++        .checked_sub(base)
++        .and_then(|rva| u32::try_from(rva).ok());
++    ensure!(
++        builder_rva.is_some_and(|rva| section_contains(image, rva, 1, true)),
++        "the original movie address function is outside executable code"
++    );
++    // SAFETY: the RVAs and signatures are for the exact executable build;
++    // they and the original target were checked to be in executable code.
++    let title = unsafe {
++        Title {
++            build_address: std::mem::transmute::<usize, BuildAddress>(build_address),
++            assign_string: std::mem::transmute::<usize, AssignString>(
++                base + offsets.string_assign as usize,
++            ),
++        }
++    };
++
++    let mut previous = 0;
++    // SAFETY: the slot is in mapped memory, with no title thread running.
++    let writable = unsafe { VirtualProtect(slot.cast(), 8, PAGE_READWRITE, &mut previous) };
++    if writable == 0 {
++        return Err(std::io::Error::last_os_error())
++            .context("making the movie address slot writable");
++    }
++    let placed = TITLE.set(title).is_ok();
++    // SAFETY: the slot is writable and the hook's title functions, if just
++    // set, are ready before the title can call it.
++    unsafe {
++        if placed {
++            let hook: BuildAddress = movie_address;
++            slot.write_volatile(hook as usize);
++        }
++        let mut ignored = 0;
++        if VirtualProtect(slot.cast(), 8, previous, &mut ignored) == 0 {
++            tracing::warn!(
++                error = %std::io::Error::last_os_error(),
++                "prompts: could not restore the movie address slot's page protection"
++            );
++        }
++    }
++    ensure!(placed, "the PlayStation hook is already placed");
++    Ok(())
++}
++
++/// A movie in memory, as the title's address text names it:
++/// `memory:$<address, hex>,<length>,<number>:<tag>`.
++#[derive(Debug, PartialEq, Eq)]
++struct InMemory<'a> {
++    address: usize,
++    len: usize,
++    tag: &'a str,
++}
++
++impl<'a> InMemory<'a> {
++    /// `None` when the text names no movie, or one shorter than a movie's
++    /// header or larger than this module copies.
++    fn parse(text: &'a str) -> Option<Self> {
++        let (fields, tag) = text.strip_prefix("memory:$")?.split_once(':')?;
++        let mut fields = fields.split(',');
++        let address = usize::from_str_radix(fields.next()?, 16).ok()?;
++        let len: usize = fields.next()?.parse().ok()?;
++        (address != 0 && (gfx::HEADER_BYTES..=LARGEST_MOVIE_BYTES).contains(&len)).then_some(Self {
++            address,
++            len,
++            tag,
++        })
++    }
++}
++
++/// The address text for one of our movies, tagged with the name the movie
++/// was asked for by. With the store's own tag in the text instead, the
++/// title's screen stayed black (Series 1.0.2.1, measured).
++fn address_text(movie: &[u8], name: &str) -> Option<CString> {
++    CString::new(format!(
++        "memory:${:016X},{},0:victory:{name}",
++        movie.as_ptr().addr(),
++        movie.len()
++    ))
++    .ok()
++}
++
++/// The text of a UI runtime string, read into a buffer of our own.
++struct UiText {
++    bytes: [u8; TEXT_BUFFER_BYTES],
++    len: usize,
++}
++
++impl UiText {
++    fn as_str(&self) -> &str {
++        self.bytes
++            .get(..self.len)
++            .and_then(|text| std::str::from_utf8(text).ok())
++            .unwrap_or_default()
++    }
++
++    /// The text of `string`. `None` when it is empty, does not fit the
++    /// buffer with its NUL, or is not UTF-8.
++    ///
++    /// # Safety
++    ///
++    /// `string` is a live UI runtime string that no other thread changes.
++    unsafe fn read(string: UiString) -> Option<Self> {
++        let block = string.0 & !STRING_FLAG_MASK;
++        if block == 0 {
++            return None;
++        }
++        let from = block.checked_add(STRING_TEXT_OFFSET_BYTES)? as *const u8;
++        let mut text = Self {
++            bytes: [0; TEXT_BUFFER_BYTES],
++            len: 0,
++        };
++        for at in 0..TEXT_BUFFER_BYTES {
++            // SAFETY: the text ends in a NUL, and the read stops at it.
++            let byte = unsafe { from.add(at).read() };
++            if byte == 0 {
++                text.len = at;
++                let valid = std::str::from_utf8(text.bytes.get(..at)?).is_ok();
++                return (valid && at > 0).then_some(text);
++            }
++            *text.bytes.get_mut(at)? = byte;
++        }
++        None
++    }
++}
++
++/// A copy of the movie at `memory`; `None` when its header does not name
++/// an uncompressed movie of that length.
++///
++/// # Safety
++///
++/// `memory` names bytes the title holds readable for this call.
++unsafe fn copy_of(memory: &InMemory) -> Option<Box<[u8]>> {
++    let from = memory.address as *const u8;
++    // SAFETY: the first bytes of the ones the title names; `InMemory`
++    // names at least a header's worth.
++    let header = unsafe { from.cast::<[u8; gfx::HEADER_BYTES]>().read_unaligned() };
++    if !gfx::names_movie(&header, memory.len) {
++        return None;
++    }
++    let mut copy = Vec::with_capacity(memory.len);
++    // SAFETY: the title names these bytes, and the copy has room for them;
++    // they are copied, since the store reuses its buffer.
++    unsafe {
++        from.copy_to_nonoverlapping(copy.as_mut_ptr(), memory.len);
++        copy.set_len(memory.len);
++    }
++    Some(copy.into_boxed_slice())
++}
++
++/// The redrawn copy of `original`, drawn once for each distinct original.
++/// `None` when it is not the icon movie or cannot be drawn; an icon movie
++/// that cannot be drawn is remembered, and not tried again.
++fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
++    let drawn_before = |kept: &Kept| {
++        kept.drawn
++            .iter()
++            .find(|drawn| drawn.original == original)
++            .map(|drawn| drawn.redrawn)
++    };
++    {
++        let kept = kept();
++        if let Some(redrawn) = drawn_before(&kept) {
++            return Some(redrawn);
++        }
++        if kept.refused.contains(&original) {
++            return None;
++        }
++        if kept.drawn.len() >= MOST_DRAWN {
++            drop(kept);
++            warn_once(Warning::TooManyMovies);
++            return None;
++        }
++    }
++    let warning = match playstation(&original, &label_glyph) {
++        Ok(drawn) => {
++            let drawn = drawn.into_boxed_slice();
++            let mut kept = kept();
++            if let Some(redrawn) = drawn_before(&kept) {
++                return Some(redrawn);
++            }
++            if kept.drawn.len() >= MOST_DRAWN {
++                drop(kept);
++                warn_once(Warning::TooManyMovies);
++                return None;
++            }
++            let redrawn: &'static [u8] = Box::leak(drawn);
++            kept.drawn.push(Drawn { original, redrawn });
++            drop(kept);
++            tracing::info!(
++                bytes = redrawn.len(),
++                "prompts: PlayStation symbols drawn into the icon movie"
++            );
++            return Some(redrawn);
++        }
++        Err(Refusal::NotIconMovie) => return None,
++        Err(Refusal::Unreadable) => Warning::Unreadable,
++        Err(Refusal::NothingDrawn) => Warning::NothingDrawn,
++    };
++    let mut kept = kept();
++    if kept.refused.len() < MOST_DRAWN && !kept.refused.contains(&original) {
++        kept.refused.push(original);
++    }
++    drop(kept);
++    warn_once(warning);
++    None
++}
++
++/// Keeps a redrawn copy of the movie at `memory` when it is the icon movie,
++/// and forgets what the store kept under its tag before.
++///
++/// # Safety
++///
++/// `memory` names bytes the title holds readable for this call.
++unsafe fn keep(memory: &InMemory) {
++    // SAFETY: forwarded from the caller.
++    let redrawn = unsafe { copy_of(memory) }.and_then(redrawn);
++    let mut kept = kept();
++    kept.stored.retain(|stored| stored.tag != memory.tag);
++    let Some(redrawn) = redrawn else {
++        return;
++    };
++    if kept.stored.len() >= MOST_STORED {
++        kept.stored.remove(0);
++    }
++    kept.stored.push(Stored {
++        tag: memory.tag.to_owned(),
++        address: memory.address,
++        len: memory.len,
++        redrawn,
++    });
++}
++
++/// The redrawn copy of the movie the store keeps at `memory`.
++fn served(memory: &InMemory) -> Option<&'static [u8]> {
++    kept()
++        .stored
++        .iter()
++        .find(|stored| {
++            stored.tag == memory.tag && stored.address == memory.address && stored.len == memory.len
++        })
++        .map(|stored| stored.redrawn)
++}
++
++/// Answers a movie that loads the icon movie by name with our copy.
++fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
++    let Some(movie) = served(memory) else {
++        return;
++    };
++    // SAFETY: the name in the caller's record, owned by the caller.
++    let Some(text) =
++        unsafe { UiText::read(name) }.and_then(|name| address_text(movie, name.as_str()))
++    else {
++        return;
++    };
++    // SAFETY: the title's own string assignment on the answer string, the
++    // way the title's function has just assigned it; the text is copied.
++    unsafe { (title.assign_string)(out, text.as_ptr()) };
++    if !SERVED.swap(true, Ordering::Relaxed) {
++        tracing::info!("prompts: the title loads the icon movie with PlayStation symbols");
++    }
++}
++
++/// The title's movie address function, with the icon movie's address
++/// replaced by our copy's.
++///
++/// The UI runtime calls it from any thread that loads a movie. It takes the
++/// [`KEPT`] lock to look up or change an entry, and redraws a movie the
++/// store hands over outside it.
++extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location: *const Location) {
++    let Some(title) = TITLE.get() else {
++        return;
++    };
++    // SAFETY: the title's own function with the title's own arguments.
++    unsafe { (title.build_address)(this, out, location) };
++    if out.is_null() || location.is_null() {
++        return;
++    }
++    // SAFETY: the caller's record and its answer string, which the caller
++    // owns for this call.
++    let (Location { kind, name }, answer) =
++        unsafe { (location.read_unaligned(), out.read_unaligned()) };
++    let Ok(request) = Request::try_from(kind) else {
++        return;
++    };
++    // SAFETY: the answer the title has just assigned, owned by the caller.
++    let Some(answer) = (unsafe { UiText::read(answer) }) else {
++        return;
++    };
++    let Some(memory) = InMemory::parse(answer.as_str()) else {
++        return;
++    };
++    match request {
++        // SAFETY: the store has just read the movie into the bytes it names.
++        Request::HandedOver => unsafe { keep(&memory) },
++        Request::LoadedByAMovie => serve(title, out, name, &memory),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::ffi::{CStr, c_char, c_void};
++    use std::sync::Mutex;
++
++    use super::super::playstation::{label_glyph, playstation, tests::title_like};
++    use super::{
++        InMemory, LARGEST_MOVIE_BYTES, Location, Request, TEXT_BUFFER_BYTES, TITLE, Title,
++        UiString, UiText, address_text, movie_address,
++    };
++
++    /// A UI runtime string block: twelve bytes of header, then the text and
++    /// its NUL, in words so that it is aligned like the title's.
++    fn block(text: &[u8]) -> Vec<u64> {
++        let mut bytes = vec![0u8; 12];
++        bytes.extend(text);
++        bytes.push(0);
++        bytes.resize(bytes.len().next_multiple_of(8), 0);
++        let (words, _) = bytes.as_chunks::<8>();
++        words.iter().map(|word| u64::from_le_bytes(*word)).collect()
++    }
++
++    fn string(block: &[u64]) -> UiString {
++        UiString(block.as_ptr().addr())
++    }
++
++    #[test]
++    fn an_address_in_memory_gives_its_address_length_and_tag() {
++        assert_eq!(
++            InMemory::parse("memory:$00000000DEADBEEF,300,0:tag-one"),
++            Some(InMemory {
++                address: 0xDEAD_BEEF,
++                len: 300,
++                tag: "tag-one",
++            })
++        );
++    }
++
++    #[test]
++    fn other_addresses_are_not_in_memory() {
++        for text in [
++            "disk:/our/movie",
++            "memory:$0000000000000000,10,0:tag",
++            "memory:$00000000DEADBEEF,0,0:tag",
++            "memory:$00000000DEADBEEF,7,0:tag",
++            "memory:$00000000DEADBEEF,ten,0:tag",
++            "memory:$00000000DEADBEEF,10,0",
++            "memory:$XYZ,10,0:tag",
++        ] {
++            assert_eq!(InMemory::parse(text), None, "{text}");
++        }
++        let too_large = format!("memory:$00000000DEADBEEF,{},0:tag", LARGEST_MOVIE_BYTES + 1);
++        assert_eq!(InMemory::parse(&too_large), None);
++        assert!(InMemory::parse("memory:$00000000DEADBEEF,8,0:tag").is_some());
++    }
++
++    #[test]
++    fn our_address_text_parses_back_to_our_movie() {
++        let movie = [1u8; 9];
++
++        let text = address_text(&movie, "our.movie").unwrap();
++
++        assert_eq!(
++            InMemory::parse(text.to_str().unwrap()),
++            Some(InMemory {
++                address: movie.as_ptr().addr(),
++                len: 9,
++                tag: "victory:our.movie",
++            })
++        );
++    }
++
++    #[test]
++    fn a_string_gives_its_text_whatever_its_flag_bits() {
++        let block = block(b"memory:$1,2,0:tag");
++
++        // SAFETY: the block is ours and ends in a NUL.
++        let read = unsafe { UiText::read(UiString(block.as_ptr().addr() | 2)) };
++
++        assert_eq!(read.as_ref().map(UiText::as_str), Some("memory:$1,2,0:tag"));
++    }
++
++    #[test]
++    fn a_null_an_empty_an_overlong_or_a_wrapping_string_gives_nothing() {
++        let empty = block(b"");
++        let longest = block(&[b'a'; TEXT_BUFFER_BYTES - 1]);
++        let overlong = block(&[b'a'; TEXT_BUFFER_BYTES]);
++
++        // SAFETY: a null string and one whose text would start past the end
++        // of the address space are not read; the blocks are ours, end in a
++        // NUL and are read no further than it.
++        let read = unsafe {
++            [
++                UiText::read(UiString(1)).is_some(),
++                UiText::read(UiString(usize::MAX)).is_some(),
++                UiText::read(string(&empty)).is_some(),
++                UiText::read(string(&longest)).is_some(),
++                UiText::read(string(&overlong)).is_some(),
++            ]
++        };
++
++        assert_eq!(read, [false, false, false, true, false]);
++    }
++
++    #[test]
++    fn only_two_kinds_of_request_are_acted_on() {
++        assert_eq!(Request::try_from(0), Ok(Request::HandedOver));
++        assert_eq!(Request::try_from(3), Ok(Request::LoadedByAMovie));
++        for kind in [1, 2, 4, u32::MAX] {
++            assert_eq!(Request::try_from(kind), Err(kind));
++        }
++    }
++
++    /// A stand-in for the title's function: the answer is the string its
++    /// first argument names.
++    unsafe extern "system" fn build_address(
++        this: *mut c_void,
++        out: *mut UiString,
++        _: *const Location,
++    ) {
++        // SAFETY: the test passes a live answer slot.
++        unsafe { out.write(UiString(this.addr())) };
++    }
++
++    static ASSIGNED: Mutex<Vec<String>> = Mutex::new(Vec::new());
++
++    /// A stand-in for the title's string assignment: it records the text.
++    unsafe extern "system" fn assign_string(_: *mut UiString, text: *const c_char) {
++        // SAFETY: the hook passes NUL-terminated text.
++        let text = unsafe { CStr::from_ptr(text) }.to_str().unwrap().to_owned();
++        ASSIGNED.lock().unwrap().push(text);
++    }
++
++    /// Asks the hook as the UI runtime would: `kind` of request, the name
++    /// `name` names, and the store's answer `answer` names. Returns the
++    /// texts the hook assigned.
++    fn ask(kind: u32, name: &[u64], answer: &[u64]) -> Vec<String> {
++        let location = Location {
++            kind,
++            name: string(name),
++        };
++        let mut out = UiString(0);
++        movie_address(
++            answer.as_ptr().cast_mut().cast(),
++            &raw mut out,
++            &raw const location,
++        );
++        assert_eq!(out.0, answer.as_ptr().addr());
++        std::mem::take(&mut *ASSIGNED.lock().unwrap())
++    }
++
++    fn in_memory(movie: &[u8], tag: &str) -> Vec<u64> {
++        block(
++            format!(
++                "memory:${:016X},{},0:{tag}",
++                movie.as_ptr().addr(),
++                movie.len()
++            )
++            .as_bytes(),
++        )
++    }
++
++    #[test]
++    fn a_movie_loaded_by_name_is_answered_with_the_redrawn_copy_of_what_the_store_holds() {
++        assert!(
++            TITLE
++                .set(Title {
++                    build_address,
++                    assign_string,
++                })
++                .is_ok()
++        );
++        let name = block(b"our.movie");
++        let icons = title_like();
++        let expected = playstation(&icons, &label_glyph).unwrap();
++        let again = icons.clone();
++        let other = [&b"GFX\x0b"[..], &13u32.to_le_bytes(), &[0; 5]].concat();
++        let (one, two) = (in_memory(&icons, "tag-one"), in_memory(&again, "tag-two"));
++
++        // Nothing is kept yet: the title's answer stands.
++        assert_eq!(ask(3, &name, &one), [""; 0]);
++
++        assert_eq!(ask(0, &name, &one), [""; 0]);
++        let served = ask(3, &name, &one);
++        assert_eq!(served.len(), 1);
++        let ours = InMemory::parse(&served[0]).unwrap();
++        assert_eq!(ours.tag, "victory:our.movie");
++        assert_ne!(ours.address, icons.as_ptr().addr());
++        assert_eq!(ours.len, expected.len());
++        // SAFETY: the hook retains the buffer it returned for the whole run.
++        let bytes = unsafe { std::slice::from_raw_parts(ours.address as *const u8, ours.len) };
++        assert_eq!(bytes, expected);
++        assert_ne!(bytes, icons);
++        // Only a movie loaded by a movie is answered with the copy.
++        assert_eq!(ask(2, &name, &one), [""; 0]);
++
++        // The same movie under another tag shares the copy.
++        assert_eq!(ask(0, &name, &two), [""; 0]);
++        assert_eq!(ask(3, &name, &two), served);
++
++        // The tag at another address is not the movie the copy was made of.
++        let moved = in_memory(&again, "tag-one");
++        assert_eq!(ask(3, &name, &moved), [""; 0]);
++
++        // Another movie handed over under the tag ends the copy's use there.
++        let replaced = in_memory(&other, "tag-one");
++        assert_eq!(ask(0, &name, &replaced), [""; 0]);
++        assert_eq!(ask(3, &name, &one), [""; 0]);
++        assert_eq!(ask(3, &name, &two), served);
++    }
++}
+diff --git a/crates/victory-game/src/prompts/playstation.rs b/crates/victory-game/src/prompts/playstation.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..7a908e72cda9e406b853e403bd294ce892223400
+--- /dev/null
++++ b/crates/victory-game/src/prompts/playstation.rs
+@@ -0,0 +1,1549 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Ported to VIctory-xmem on 2026-12-04 from tyr0nsur/Darner.
++// Source revision: e3dc83a1d3b8fd16de2302d496d4cb11b25bc38f.
++// crates/darner-game/src/prompts/playstation.rs
++// Uses built-in outlines for the labels under Windows and Wine.
++
++//! PlayStation prompts in place of the title's Xbox button pictures, drawn
++//! here from lines and arcs into the shapes each icon already has (the hook
++//! can redraw an icon's shapes, not add any).
++//!
++//! A, B, X and Y keep their disc and the colour of their letters, which
++//! become cross, circle, square and triangle outlines about two thirds of
++//! the disc across. The shoulders and triggers become near-square tags in
++//! the frame's colour reading L1, R1, L2 and R2 in the host's font, in the
++//! colour of the title's letters, outlined in that colour where the icon
++//! has a shape to spare for it. The stick clicks read L3 and R3 in a
++//! plain disc. View becomes the touchpad, outlined in the colour of View's
++//! lines, and Menu the Options button, both silhouettes in the frame's
++//! colour with no disc, and the direction pad
++//! four separate arrows, the pressed ones bright and the others dim. The
++//! sticks' directions keep their pictures.
++
++use std::collections::HashMap;
++use std::f64::consts::{FRAC_1_SQRT_2, TAU};
++
++use victory_formats::gfx::{self, Contour, Edge, Movie, Point, ShapeBody};
++
++use super::{CELL_TWIPS, EmPoint, Glyph, Icons, PadControl, Refusal, controls, read_icons};
++
++/// A point in twips, y down, before it is rounded.
++type Twips = [f64; 2];
++
++/// The middle of an icon's cell, where the key caps are drawn too.
++const CELL_MIDDLE: Twips = [CELL_TWIPS as f64 / 2.0; 2];
++
++/// The share of its disc a letter of the title's button pictures takes
++/// (14 to 15 of 30 to 33 pixels at 1440p, Series 1.0.2.1). The face
++/// symbols are sized against the disc found from it.
++const LETTER_IN_DISC: f64 = 0.46;
++/// Each face symbol's own width and its stroke (the cross's bars), as
++/// shares of the disc, as a PlayStation pad's symbols are drawn in prompts.
++const CIRCLE: [f64; 2] = [0.715, 0.105];
++const TRIANGLE: [f64; 2] = [0.755, 0.12];
++const SQUARE: [f64; 2] = [0.62, 0.10];
++const CROSS: [f64; 2] = [0.63, 0.12];
++/// The triangle's height, as a share of its width.
++const TRIANGLE_HEIGHT: f64 = 0.9;
++/// How far the triangle's bounds are raised from the frame's middle, as a
++/// share of its height, so that it looks centred: its centroid is a sixth
++/// of its height low in its bounds, and a PlayStation pad's prompts leave it
++/// about 4% of the disc low.
++const TRIANGLE_RAISE: f64 = 0.11;
++/// The room of a stick click's L3 or R3, its width and height as shares of
++/// its plain disc.
++const STICK_LETTERING: [f64; 2] = [0.71, 0.46];
++/// The touchpad, as shares of the frame: its top edge's width, its bottom
++/// edge's, its height, and how far its bottom edge bows down.
++const TOUCHPAD_TOP: f64 = 1.2;
++const TOUCHPAD_BOTTOM: f64 = 1.0;
++const TOUCHPAD_HEIGHT: f64 = 0.5;
++const TOUCHPAD_BOW: f64 = 0.06;
++/// The Options button, as shares of the frame: a pill (its width and
++/// height) under three short lines (their width, thickness and the gap
++/// between them, and the gap above the pill), all about a capital letter
++/// of the title's text tall.
++const OPTIONS_PILL: [f64; 2] = [0.32, 0.544];
++const OPTIONS_LINES: [f64; 3] = [0.48, 0.096, 0.08];
++const OPTIONS_GAP: f64 = 0.112;
++/// A shoulder's tag: its height as a multiple of the title's lettering's
++/// (the lettering is 56% of the tag), its width as a share of its height,
++/// its corners' radius as a share of its height, and the room of its
++/// lettering as shares of its width and height.
++const TAG_HEIGHT: f64 = 1.0 / 0.56;
++const TAG_WIDTH: f64 = 1.2;
++const TAG_CORNER: f64 = 0.2;
++const TAG_LETTERING: [f64; 2] = [0.76, 0.56];
++/// How much larger a bumper's tag is than a trigger's: as tall as a
++/// capital letter of the title's text beside it.
++const BUMPER_TAG: f64 = 1.5;
++/// The direction pad's arrows, as shares of the icon's cell: how far each
++/// reaches from the middle (each 40% of the cell long), its width, and the
++/// gap from the middle to its point; the pressed arrows' colour and the
++/// others'.
++const DPAD_REACH: f64 = 0.45;
++const DPAD_WIDTH: f64 = 0.28;
++const DPAD_GAP: f64 = 0.05;
++const DPAD_PRESSED: [u8; 4] = [0xFF; 4];
++const DPAD_IDLE: [u8; 4] = [0x8A, 0x8A, 0x8A, 0xFF];
++
++/// The face buttons' symbols.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Symbol {
++    Cross,
++    Circle,
++    Square,
++    Triangle,
++}
++
++/// What an icon becomes.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Redraw {
++    /// The front shape becomes the symbol.
++    Face(Symbol),
++    /// The back shape becomes a tag in the frame's colour and the front
++    /// shape the lettering on it; the shapes between go.
++    Bumper(&'static str),
++    /// The back shape becomes a tag and the two front shapes, the title's
++    /// two letters, the two characters on it; the shapes between (the rest
++    /// of the Xbox trigger) go. A hold ring is not one of them: the title
++    /// draws one around some of the prompts that use this icon.
++    Trigger(&'static str),
++    /// The back shape becomes a plain disc in the frame's colour, as large
++    /// as the disc of the sticks' own icons, and the front shape the
++    /// lettering on it; the shapes between (the click's arrow tabs) go. A
++    /// hold ring is not one of them: the title draws one around some of
++    /// the prompts that use this icon and not around others.
++    Stick(&'static str),
++    /// The back shape becomes the touchpad, in the frame's colour; the
++    /// others go.
++    Touchpad,
++    /// The back shape becomes the Options button, in the frame's colour;
++    /// the others go.
++    Options,
++    /// The back shape becomes the arrows not pressed, dim, and the front
++    /// shape the pressed ones, both in the frame's colour; the others go.
++    Dpad(&'static [PadControl]),
++}
++
++fn redraw(controls: &'static [PadControl]) -> Option<Redraw> {
++    use PadControl as C;
++    let pad = |control: &PadControl| matches!(control, C::Up | C::Down | C::Left | C::Right);
++    Some(match controls {
++        [C::A] => Redraw::Face(Symbol::Cross),
++        [C::B] => Redraw::Face(Symbol::Circle),
++        [C::X] => Redraw::Face(Symbol::Square),
++        [C::Y] => Redraw::Face(Symbol::Triangle),
++        [C::LeftShoulder] => Redraw::Bumper("L1"),
++        [C::RightShoulder] => Redraw::Bumper("R1"),
++        [C::LeftTrigger] => Redraw::Trigger("L2"),
++        [C::RightTrigger] => Redraw::Trigger("R2"),
++        [C::LeftStick] => Redraw::Stick("L3"),
++        [C::RightStick] => Redraw::Stick("R3"),
++        [C::View] => Redraw::Touchpad,
++        [C::Menu] => Redraw::Options,
++        _ if !controls.is_empty() && controls.iter().all(pad) => Redraw::Dpad(controls),
++        _ => return None,
++    })
++}
++
++/// Twice the signed area of a polygon: above zero when it runs clockwise
++/// on the screen (y down).
++fn turning(points: &[Twips]) -> f64 {
++    let next = points.iter().cycle().skip(1);
++    points
++        .iter()
++        .zip(next)
++        .map(|(a, b)| a[0] * b[1] - b[0] * a[1])
++        .sum()
++}
++
++/// A closed polygon through `points`, turned clockwise for a filled outline
++/// or the other way for a hole, as [`gfx::shape`] fills them.
++fn polygon(points: &[Twips], filled: bool) -> Contour<Twips> {
++    let mut points = points.to_vec();
++    if (turning(&points) > 0.0) != filled {
++        points.reverse();
++    }
++    let start = points[0];
++    Contour {
++        start,
++        edges: points[1..]
++            .iter()
++            .chain([&start])
++            .map(|&point| Edge::Line(point))
++            .collect(),
++    }
++}
++
++/// A circle of eight curves, clockwise when `filled`.
++fn circle(middle: Twips, radius: f64, filled: bool) -> Contour<Twips> {
++    const CURVES: u32 = 8;
++    let step = TAU / f64::from(CURVES) * if filled { 1.0 } else { -1.0 };
++    let reach = radius / (step / 2.0).cos();
++    let at = |angle: f64, from: f64| {
++        [
++            middle[0] + from * angle.cos(),
++            middle[1] + from * angle.sin(),
++        ]
++    };
++    let start = at(0.0, radius);
++    let edges = (1..=CURVES)
++        .map(|index| Edge::Curve {
++            control: at((f64::from(index) - 0.5) * step, reach),
++            to: if index == CURVES {
++                start
++            } else {
++                at(f64::from(index) * step, radius)
++            },
++        })
++        .collect();
++    Contour { start, edges }
++}
++
++/// The triangle's three corners, apex first, `width` wide, its bounds
++/// raised from `middle` so that it looks centred there.
++fn triangle_corners(middle: Twips, width: f64) -> [Twips; 3] {
++    let height = width * TRIANGLE_HEIGHT;
++    let [x, y] = [middle[0], middle[1] - height * TRIANGLE_RAISE];
++    [
++        [x, y - height / 2.0],
++        [x + width / 2.0, y + height / 2.0],
++        [x - width / 2.0, y + height / 2.0],
++    ]
++}
++
++/// `corners` drawn in by `by` on every side: scaled about their incentre.
++fn inset(corners: [Twips; 3], by: f64) -> [Twips; 3] {
++    let length = |a: Twips, b: Twips| (a[0] - b[0]).hypot(a[1] - b[1]);
++    let [a, b, c] = corners;
++    let sides = [length(b, c), length(c, a), length(a, b)];
++    let perimeter: f64 = sides.iter().sum();
++    let centre = [0, 1].map(|axis| {
++        sides
++            .iter()
++            .zip(corners)
++            .map(|(side, corner)| side * corner[axis])
++            .sum::<f64>()
++            / perimeter
++    });
++    let inradius = turning(&corners).abs() / perimeter;
++    let scale = (inradius - by) / inradius;
++    corners.map(|corner| [0, 1].map(|axis| centre[axis] + (corner[axis] - centre[axis]) * scale))
++}
++
++/// A face button's symbol around `middle`, in a disc `disc` across.
++fn symbol(symbol: Symbol, middle: Twips, disc: f64) -> Vec<Contour<Twips>> {
++    let [size, stroke] = match symbol {
++        Symbol::Cross => CROSS,
++        Symbol::Circle => CIRCLE,
++        Symbol::Square => SQUARE,
++        Symbol::Triangle => TRIANGLE,
++    }
++    .map(|share| share * disc);
++    let [x, y] = middle;
++    match symbol {
++        Symbol::Cross => {
++            // A plus of arms `reach` long and `stroke` wide, with flat ends,
++            // turned an eighth of a turn: its corners then reach half the
++            // cross's side.
++            let half = stroke / 2.0;
++            let reach = size * FRAC_1_SQRT_2 - half;
++            let plus = [
++                [half, reach],
++                [half, half],
++                [reach, half],
++                [reach, -half],
++                [half, -half],
++                [half, -reach],
++                [-half, -reach],
++                [-half, -half],
++                [-reach, -half],
++                [-reach, half],
++                [-half, half],
++                [-half, reach],
++            ];
++            let turned =
++                plus.map(|[u, v]| [x + (u - v) * FRAC_1_SQRT_2, y + (u + v) * FRAC_1_SQRT_2]);
++            vec![polygon(&turned, true)]
++        }
++        Symbol::Circle => {
++            let radius = size / 2.0;
++            vec![
++                circle(middle, radius, true),
++                circle(middle, radius - stroke, false),
++            ]
++        }
++        Symbol::Square => {
++            let square = |half: f64| {
++                [
++                    [x - half, y - half],
++                    [x + half, y - half],
++                    [x + half, y + half],
++                    [x - half, y + half],
++                ]
++            };
++            vec![
++                polygon(&square(size / 2.0), true),
++                polygon(&square(size / 2.0 - stroke), false),
++            ]
++        }
++        Symbol::Triangle => {
++            let corners = triangle_corners(middle, size);
++            vec![
++                polygon(&corners, true),
++                polygon(&inset(corners, stroke), false),
++            ]
++        }
++    }
++}
++
++/// The touchpad around `middle`, sized against a frame `frame` across: a
++/// filled silhouette wider than the frame and short, its top edge wider
++/// than its bottom one, which bows down.
++fn touchpad(middle: Twips, frame: f64) -> Contour<Twips> {
++    touchpad_grown(middle, frame, 0.0)
++}
++
++/// [`touchpad`], `grow` larger on every side.
++fn touchpad_grown(middle: Twips, frame: f64, grow: f64) -> Contour<Twips> {
++    let [x, y] = middle;
++    let (top, bottom) = (
++        y - frame * TOUCHPAD_HEIGHT / 2.0 - grow,
++        y + frame * TOUCHPAD_HEIGHT / 2.0 + grow,
++    );
++    let (wide, narrow) = (
++        frame * TOUCHPAD_TOP / 2.0 + grow,
++        frame * TOUCHPAD_BOTTOM / 2.0 + grow,
++    );
++    let start = [x - wide, top];
++    Contour {
++        start,
++        edges: vec![
++            Edge::Line([x + wide, top]),
++            Edge::Line([x + narrow, bottom]),
++            // A quadratic bows half as far as its control point.
++            Edge::Curve {
++                control: [x, bottom + 2.0 * frame * TOUCHPAD_BOW],
++                to: [x - narrow, bottom],
++            },
++            Edge::Line(start),
++        ],
++    }
++}
++
++/// `contour` run the other way round: a filled outline becomes a hole.
++fn reversed(contour: &Contour<Twips>) -> Contour<Twips> {
++    // The points the edges run through, the start first and last.
++    let mut points = vec![contour.start];
++    points.extend(contour.edges.iter().map(|edge| match *edge {
++        Edge::Line(to) | Edge::Curve { to, .. } => to,
++    }));
++    let edges = contour
++        .edges
++        .iter()
++        .enumerate()
++        .rev()
++        .map(|(index, edge)| match *edge {
++            Edge::Line(_) => Edge::Line(points[index]),
++            Edge::Curve { control, .. } => Edge::Curve {
++                control,
++                to: points[index],
++            },
++        })
++        .collect();
++    Contour {
++        start: *points.last().unwrap_or(&contour.start),
++        edges,
++    }
++}
++
++/// A band along the inside of a filled outline: the outline with `shrunk`
++/// (the outline drawn smaller by the band's width) as its hole. Drawn over
++/// the outline's own fill, it is that fill's edge in another colour, and
++/// nothing grows past the outline.
++fn ring(outline: Contour<Twips>, shrunk: &Contour<Twips>) -> Vec<Contour<Twips>> {
++    vec![outline, reversed(shrunk)]
++}
++
++/// The width of the band along the edge of a tag or the touchpad, drawn in
++/// a shape the icon no longer needs, as the title's own pictures have a
++/// thin edge: as a share of the tag's height and of the frame.
++const TAG_RING: f64 = 0.09;
++const TOUCHPAD_RING: f64 = 0.06;
++
++/// A filled box around `middle`, `half` its width and height, its corners
++/// rounded by `radius`; clockwise.
++fn rounded_box(middle: Twips, half: [f64; 2], radius: f64) -> Contour<Twips> {
++    let [x, y] = middle;
++    let (left, right, top, bottom) = (x - half[0], x + half[0], y - half[1], y + half[1]);
++    let corner = |control: Twips, to: Twips| Edge::Curve { control, to };
++    let start = [left + radius, top];
++    Contour {
++        start,
++        edges: vec![
++            Edge::Line([right - radius, top]),
++            corner([right, top], [right, top + radius]),
++            Edge::Line([right, bottom - radius]),
++            corner([right, bottom], [right - radius, bottom]),
++            Edge::Line([left + radius, bottom]),
++            corner([left, bottom], [left, bottom - radius]),
++            Edge::Line([left, top + radius]),
++            corner([left, top], start),
++        ],
++    }
++}
++
++/// The Options button around `middle`, in a frame `frame` across: three
++/// short lines over a small upright pill.
++fn options(middle: Twips, frame: f64) -> Vec<Contour<Twips>> {
++    let [x, y] = middle;
++    let [pill_width, pill_height] = OPTIONS_PILL.map(|share| share * frame);
++    let [width, thickness, gap] = OPTIONS_LINES.map(|share| share * frame);
++    let lines = 3.0 * thickness + 2.0 * gap;
++    let top = y - (lines + OPTIONS_GAP * frame + pill_height) / 2.0;
++    let mut contours: Vec<Contour<Twips>> = (0..3)
++        .map(|index| {
++            let upper = top + f64::from(index) * (thickness + gap);
++            polygon(
++                &[
++                    [x - width / 2.0, upper],
++                    [x + width / 2.0, upper],
++                    [x + width / 2.0, upper + thickness],
++                    [x - width / 2.0, upper + thickness],
++                ],
++                true,
++            )
++        })
++        .collect();
++    let pill_middle = [x, top + lines + OPTIONS_GAP * frame + pill_height / 2.0];
++    contours.push(rounded_box(
++        pill_middle,
++        [pill_width / 2.0, pill_height / 2.0],
++        pill_width / 2.0,
++    ));
++    contours
++}
++
++/// The direction pad's arrow for `direction` around `middle`, in a frame
++/// `frame` across: an arm pointing at the middle.
++fn arrow(middle: Twips, frame: f64, direction: PadControl) -> Contour<Twips> {
++    let (reach, half, gap) = (
++        DPAD_REACH * frame,
++        DPAD_WIDTH * frame / 2.0,
++        DPAD_GAP * frame,
++    );
++    // Up's arrow, then turned a quarter at a time (y down).
++    let up = [
++        [-half, -reach],
++        [half, -reach],
++        [half, -gap - half],
++        [0.0, -gap],
++        [-half, -gap - half],
++    ];
++    let turn = |[u, v]: Twips| -> Twips {
++        match direction {
++            PadControl::Right => [-v, u],
++            PadControl::Down => [-u, -v],
++            PadControl::Left => [v, -u],
++            _ => [u, v],
++        }
++    };
++    let points = up.map(|point| {
++        let [u, v] = turn(point);
++        [middle[0] + u, middle[1] + v]
++    });
++    polygon(&points, true)
++}
++
++/// The left, top, right and bottom edges of a shape or of contours.
++type Room = [f64; 4];
++
++fn middle([left, top, right, bottom]: Room) -> Twips {
++    [(left + right) / 2.0, (top + bottom) / 2.0]
++}
++
++/// The characters of `text` set in one row from `glyphs`, each its own
++/// contours, y down from the baseline; and the room they take.
++fn set(text: &str, glyphs: &HashMap<char, Glyph>) -> Option<(Vec<Vec<Contour<EmPoint>>>, Room)> {
++    let mut pen = 0.0;
++    let mut characters = Vec::new();
++    for character in text.chars() {
++        let glyph = glyphs.get(&character)?;
++        let place = |[x, y]: EmPoint| [x + pen, -y];
++        characters.push(
++            glyph
++                .contours
++                .iter()
++                .map(|contour| contour.map(place))
++                .collect::<Vec<_>>(),
++        );
++        pen += glyph.advance_ems;
++    }
++    let room = characters.iter().flatten().flat_map(Contour::points).fold(
++        [f64::MAX, f64::MAX, f64::MIN, f64::MIN],
++        |[l, t, r, b], [x, y]| [l.min(x), t.min(y), r.max(x), b.max(y)],
++    );
++    (room[2] > room[0] && room[3] > room[1]).then_some((characters, room))
++}
++
++/// `text` from `glyphs`, as large as fits in `room` and centred in it,
++/// each character's contours apart.
++fn lettering(
++    text: &str,
++    glyphs: &HashMap<char, Glyph>,
++    room: Room,
++) -> Option<Vec<Vec<Contour<Twips>>>> {
++    let (characters, own) = set(text, glyphs)?;
++    let scale =
++        ((room[2] - room[0]) / (own[2] - own[0])).min((room[3] - room[1]) / (own[3] - own[1]));
++    let (to, from) = (middle(room), middle(own));
++    let place = |[x, y]: EmPoint| [to[0] + (x - from[0]) * scale, to[1] + (y - from[1]) * scale];
++    Some(
++        characters
++            .iter()
++            .map(|contours| contours.iter().map(|contour| contour.map(place)).collect())
++            .collect(),
++    )
++}
++
++// Every point lies near the title's own icons, so the conversion keeps it.
++#[expect(clippy::cast_possible_truncation, reason = "a position near one icon")]
++fn rounded(contours: &[Contour<Twips>]) -> Vec<Contour> {
++    contours
++        .iter()
++        .map(|contour| {
++            contour.map(|[x, y]| Point {
++                x: x.round() as i32,
++                y: y.round() as i32,
++            })
++        })
++        .collect()
++}
++
++/// A shoulder's tag in the middle of `frame`, for lettering `letters` tall
++/// and no larger than the frame, then `scale` times that; and the room of
++/// the lettering on it; and the tag drawn in by [`TAG_RING`] of its height,
++/// for a band along its edge.
++fn tag(frame: Room, letters: f64, scale: f64) -> (Contour<Twips>, Room, Contour<Twips>) {
++    let height = (letters * TAG_HEIGHT).min(frame[3] - frame[1]);
++    let width = (height * TAG_WIDTH).min(frame[2] - frame[0]);
++    let [width, height] = [width * scale, height * scale];
++    let [x, y] = middle(frame);
++    let corner = height * TAG_CORNER;
++    let box_ = rounded_box([x, y], [width / 2.0, height / 2.0], corner);
++    let band = height * TAG_RING;
++    let shrunk = rounded_box(
++        [x, y],
++        [width / 2.0 - band, height / 2.0 - band],
++        (corner - band).max(0.0),
++    );
++    let [w, h] = [
++        width * TAG_LETTERING[0] / 2.0,
++        height * TAG_LETTERING[1] / 2.0,
++    ];
++    (box_, [x - w, y - h, x + w, y + h], shrunk)
++}
++
++/// How light a colour looks, 0 to 255 (the sRGB weights, alpha left out).
++fn lightness([r, g, b, _]: [u8; 4]) -> f64 {
++    0.2126 * f64::from(r) + 0.7152 * f64::from(g) + 0.0722 * f64::from(b)
++}
++
++/// Of `colours`, the one `letters` stand out on most.
++fn to_read_on(letters: [u8; 4], colours: &[[u8; 4]]) -> [u8; 4] {
++    let apart = |colour: [u8; 4]| (lightness(colour) - lightness(letters)).abs();
++    colours
++        .iter()
++        .copied()
++        .max_by(|a, b| apart(*a).total_cmp(&apart(*b)))
++        .unwrap_or(letters)
++}
++
++/// What a tag is filled with under `letters`: one of `colours` they stand
++/// out on, else white under dark letters and black under light ones (no
++/// lettering on a tag of its own colour: the triggers' back shape is the
++/// title's black outline, and their letters are black too).
++fn tag_fill(letters: [u8; 4], colours: &[[u8; 4]]) -> [u8; 4] {
++    let fill = to_read_on(letters, colours);
++    if (lightness(fill) - lightness(letters)).abs() >= READABLE {
++        fill
++    } else if lightness(letters) < 128.0 {
++        [0xFF; 4]
++    } else {
++        [0, 0, 0, 0xFF]
++    }
++}
++
++/// The least difference in [`lightness`] lettering is read on.
++const READABLE: f64 = 96.0;
++
++/// A shape's room and the colour of its fill, when that is one colour.
++fn look(movie: &Movie, shape: u16) -> Option<(Room, [u8; 4])> {
++    let look = movie.shape_look(shape)?;
++    let room = [look.low.x, look.low.y, look.high.x, look.high.y].map(f64::from);
++    (room[2] > room[0] && room[3] > room[1]).then_some((room, look.rgba?))
++}
++
++/// The new bodies of one icon's shapes, back to front; `None` when the icon
++/// keeps its picture.
++fn redrawn(
++    movie: &Movie,
++    redraw: Redraw,
++    shapes: &[u16],
++    glyphs: &HashMap<char, Glyph>,
++    stick_disc: Option<f64>,
++) -> Option<Vec<ShapeBody>> {
++    let [back, .., front] = *shapes else {
++        return None;
++    };
++    let (frame, frame_rgba) = look(movie, back)?;
++    let (room, rgba) = look(movie, front)?;
++    let drawn = |contours: &[Contour<Twips>]| gfx::shape(front, rgba, &rounded(contours));
++    // The face symbols' disc, from the letter's height.
++    let disc = (room[3] - room[1]) / LETTER_IN_DISC;
++    let across = (frame[2] - frame[0]).min(frame[3] - frame[1]);
++    // The shapes between the back and the front, drawn empty.
++    let between = || {
++        shapes[1..shapes.len() - 1]
++            .iter()
++            .map(|&shape| gfx::shape(shape, rgba, &[]))
++    };
++    Some(match redraw {
++        Redraw::Face(face) => vec![drawn(&symbol(face, middle(frame), disc))?],
++        Redraw::Stick(text) => {
++            let [x, y] = CELL_MIDDLE;
++            let disc = stick_disc.unwrap_or(across);
++            let [width, height] = STICK_LETTERING.map(|share| share * disc / 2.0);
++            let room = [x - width, y - height, x + width, y + height];
++            let mut bodies = vec![
++                gfx::shape(
++                    back,
++                    frame_rgba,
++                    &rounded(&[circle([x, y], disc / 2.0, true)]),
++                )?,
++                drawn(&lettering(text, glyphs, room)?.concat())?,
++            ];
++            bodies.extend(between().collect::<Option<Vec<_>>>()?);
++            bodies
++        }
++        Redraw::Touchpad => {
++            // The silhouette in the frame's colour, and around it, in the colour of the
++            // title's own View lines (the front shape, which goes otherwise), an outline
++            // that keeps it from reading as a dark box on a dark scene.
++            let silhouette = touchpad(middle(frame), across);
++            let shrunk = touchpad_grown(middle(frame), across, -across * TOUCHPAD_RING);
++            let outline = ring(silhouette.clone(), &shrunk);
++            let mut bodies = vec![gfx::shape(back, frame_rgba, &rounded(&[silhouette]))?];
++            bodies.extend(between().collect::<Option<Vec<_>>>()?);
++            bodies.push(gfx::shape(front, rgba, &rounded(&outline))?);
++            bodies
++        }
++        Redraw::Options => {
++            let button = options(middle(frame), across);
++            let mut bodies = vec![gfx::shape(back, frame_rgba, &rounded(&button))?];
++            bodies.extend(between().collect::<Option<Vec<_>>>()?);
++            bodies.push(gfx::shape(front, rgba, &[])?);
++            bodies
++        }
++        Redraw::Dpad(pressed) => {
++            let directions = [
++                PadControl::Up,
++                PadControl::Right,
++                PadControl::Down,
++                PadControl::Left,
++            ];
++            let arrows = |on: bool| -> Vec<Contour<Twips>> {
++                directions
++                    .into_iter()
++                    .filter(|direction| pressed.contains(direction) == on)
++                    .map(|direction| arrow(CELL_MIDDLE, f64::from(CELL_TWIPS), direction))
++                    .collect()
++            };
++            let mut bodies = vec![gfx::shape(back, DPAD_IDLE, &rounded(&arrows(false)))?];
++            bodies.extend(between().collect::<Option<Vec<_>>>()?);
++            bodies.push(gfx::shape(front, DPAD_PRESSED, &rounded(&arrows(true)))?);
++            bodies
++        }
++        Redraw::Bumper(text) => {
++            let (tag, room, shrunk) = tag(frame, room[3] - room[1], BUMPER_TAG);
++            let outline = ring(tag.clone(), &shrunk);
++            let mut bodies = vec![
++                gfx::shape(back, frame_rgba, &rounded(&[tag]))?,
++                drawn(&lettering(text, glyphs, room)?.concat())?,
++            ];
++            // The first shape between, when there is one, outlines the tag in the
++            // letters' colour; the others go.
++            let mut spare = shapes[1..shapes.len() - 1].iter();
++            if let Some(&shape) = spare.next() {
++                bodies.push(gfx::shape(shape, rgba, &rounded(&outline))?);
++            }
++            bodies.extend(
++                spare
++                    .map(|&shape| gfx::shape(shape, rgba, &[]))
++                    .collect::<Option<Vec<_>>>()?,
++            );
++            bodies
++        }
++        Redraw::Trigger(text) => {
++            // The two front shapes, left one first.
++            let [.., _, next, _] = *shapes else {
++                return None;
++            };
++            let (other, other_rgba) = look(movie, next)?;
++            let mut pair = [(next, other, other_rgba), (front, room, rgba)];
++            pair.sort_by(|a, b| middle(a.1)[0].total_cmp(&middle(b.1)[0]));
++            let letters = other[3].max(room[3]) - other[1].min(room[1]);
++            let (tag, room, shrunk) = tag(frame, letters, 1.0);
++            let [first, second] = <[_; 2]>::try_from(lettering(text, glyphs, room)?).ok()?;
++            let [(left, _, left_rgba), (right, _, right_rgba)] = pair;
++            // The title's trigger is a black outline (the back shape), a white body (the
++            // first shape between) and black letters. The tag is filled with whichever
++            // of those two colours the letters stand out on, inside a band of the other
++            // along its edge: a white tag with a thin black edge, as the other buttons
++            // are white discs. (Filled with the back shape's black, it was a black box
++            // with black letters.) With no shape between, the back shape is the tag,
++            // in a colour the letters stand out on.
++            let rest = &shapes[1..shapes.len() - 2];
++            let mut bodies = match rest.first() {
++                Some(&body) => {
++                    let body_rgba = look(movie, body).map_or(frame_rgba, |(_, rgba)| rgba);
++                    let fill = tag_fill(left_rgba, &[body_rgba, frame_rgba]);
++                    let edge = if fill == frame_rgba {
++                        body_rgba
++                    } else {
++                        frame_rgba
++                    };
++                    vec![
++                        gfx::shape(back, edge, &rounded(&[tag]))?,
++                        gfx::shape(body, fill, &rounded(&[shrunk]))?,
++                    ]
++                }
++                None => vec![gfx::shape(
++                    back,
++                    tag_fill(left_rgba, &[frame_rgba]),
++                    &rounded(&[tag]),
++                )?],
++            };
++            bodies.push(gfx::shape(left, left_rgba, &rounded(&first))?);
++            bodies.push(gfx::shape(right, right_rgba, &rounded(&second))?);
++            bodies.extend(
++                rest.iter()
++                    .skip(1)
++                    .map(|&shape| gfx::shape(shape, rgba, &[]))
++                    .collect::<Option<Vec<_>>>()?,
++            );
++            bodies
++        }
++    })
++}
++
++/// The five label characters drawn on an em grid, with y down in the outlines
++/// below. Keeping them as vector paths also works when Wine has no Segoe UI.
++pub(super) fn label_glyph(character: char) -> Option<Glyph> {
++    let outline: &[Twips] = match character {
++        'L' => &[[0., 0.], [2., 0.], [2., 8.], [6., 8.], [6., 10.], [0., 10.]],
++        'R' => &[
++            [0., 0.],
++            [4.5, 0.],
++            [6., 1.5],
++            [6., 4.],
++            [4.8, 5.2],
++            [6.3, 10.],
++            [4.2, 10.],
++            [2.8, 5.7],
++            [1.9, 5.7],
++            [1.9, 10.],
++            [0., 10.],
++        ],
++        '1' => &[
++            [0., 2.],
++            [2.5, 0.],
++            [4., 0.],
++            [4., 8.2],
++            [6., 8.2],
++            [6., 10.],
++            [0., 10.],
++            [0., 8.2],
++            [2.1, 8.2],
++            [2.1, 2.7],
++            [0., 4.2],
++        ],
++        '2' => &[
++            [0., 1.5],
++            [1.5, 0.],
++            [4.5, 0.],
++            [6., 1.5],
++            [6., 4.3],
++            [2.2, 8.2],
++            [6., 8.2],
++            [6., 10.],
++            [0., 10.],
++            [0., 8.1],
++            [4.1, 3.7],
++            [4.1, 2.5],
++            [3.5, 1.8],
++            [2.4, 1.8],
++            [1.8, 2.5],
++            [1.8, 3.1],
++            [0., 3.1],
++        ],
++        '3' => &[
++            [0., 1.5],
++            [1.5, 0.],
++            [4.4, 0.],
++            [6., 1.5],
++            [6., 4.],
++            [5., 5.],
++            [6., 6.],
++            [6., 8.5],
++            [4.5, 10.],
++            [1.5, 10.],
++            [0., 8.5],
++            [0., 7.1],
++            [1.8, 7.1],
++            [1.8, 7.6],
++            [2.4, 8.2],
++            [3.6, 8.2],
++            [4.1, 7.6],
++            [4.1, 6.6],
++            [3.5, 5.9],
++            [2., 5.9],
++            [2., 4.1],
++            [3.5, 4.1],
++            [4.1, 3.4],
++            [4.1, 2.4],
++            [3.6, 1.8],
++            [2.4, 1.8],
++            [1.8, 2.4],
++            [1.8, 2.9],
++            [0., 2.9],
++        ],
++        _ => return None,
++    };
++    let to_ems = |[x, y]: Twips| [x / 10.0, (10.0 - y) / 10.0];
++    let mut contours = vec![polygon(outline, true).map(to_ems)];
++    if character == 'R' {
++        let hole = [
++            [1.9, 1.8],
++            [3.6, 1.8],
++            [4.1, 2.3],
++            [4.1, 3.3],
++            [3.6, 3.9],
++            [1.9, 3.9],
++        ];
++        contours.push(polygon(&hole, false).map(to_ems));
++    }
++    Some(Glyph {
++        contours,
++        advance_ems: 0.8,
++    })
++}
++
++/// `movie` with PlayStation symbols in the known icons, the lettering of
++/// L1, R1, L2, R2, L3 and R3 drawn with `glyph`'s outlines.
++pub(super) fn playstation(
++    movie: &[u8],
++    glyph: &dyn Fn(char) -> Option<Glyph>,
++) -> Result<Vec<u8>, Refusal> {
++    let Icons { movie, icons } = read_icons(movie)?;
++    let glyphs: HashMap<char, Glyph> = "LR123"
++        .chars()
++        .filter_map(|character| Some((character, glyph(character)?)))
++        .collect();
++    // The plain disc of the sticks' own icons (a stick's L or R), for the
++    // clicks' L3 and R3: its back shape's smaller side.
++    let stick_disc = icons
++        .iter()
++        .find(|(number, _)| {
++            controls(*number).is_some_and(|controls| {
++                controls.len() == 4 && controls.contains(&PadControl::LeftStickUp)
++            })
++        })
++        .and_then(|(_, shapes)| look(&movie, *shapes.first()?))
++        .map(|(room, _)| (room[2] - room[0]).min(room[3] - room[1]));
++    let bodies: Vec<ShapeBody> = icons
++        .iter()
++        .filter_map(|(number, shapes)| {
++            let redraw = redraw(controls(*number)?)?;
++            redrawn(&movie, redraw, shapes, &glyphs, stick_disc)
++        })
++        .flatten()
++        .collect();
++    if bodies.is_empty() {
++        return Err(Refusal::NothingDrawn);
++    }
++    movie.replace_shapes(&bodies).ok_or(Refusal::Unreadable)
++}
++
++#[cfg(test)]
++pub(super) mod tests {
++    use victory_formats::gfx::{self, Contour, Edge, Movie, Point, ShapeLook};
++
++    use super::super::fixtures::{icon_movie, known_icons};
++    use super::super::{Glyph, ICONS, PadControl, Refusal, controls};
++    use super::{
++        Redraw, Symbol, Twips, arrow, inset, label_glyph, options, playstation, polygon, redraw,
++        ring, rounded, rounded_box, symbol, tag_fill, touchpad, triangle_corners, turning,
++    };
++
++    const WHITE: [u8; 4] = [0xFF; 4];
++    const LETTERS: [u8; 4] = [10, 20, 30, 0xFF];
++
++    /// A shape of one rectangle in one colour.
++    fn solid(id: u16, rgba: [u8; 4], [left, top, right, bottom]: [i32; 4]) -> gfx::ShapeBody {
++        let point = |x, y| Point { x, y };
++        let rectangle = Contour {
++            start: point(left, top),
++            edges: [
++                point(right, top),
++                point(right, bottom),
++                point(left, bottom),
++                point(left, top),
++            ]
++            .map(Edge::Line)
++            .to_vec(),
++        };
++        gfx::shape(id, rgba, &[rectangle]).unwrap()
++    }
++
++    /// The icon number that pictures `wanted` alone.
++    fn number_of(wanted: PadControl) -> u16 {
++        let (number, _) = known_icons()
++            .into_iter()
++            .find(|&(number, _)| controls(number) == Some(&[wanted][..]))
++            .unwrap();
++        u16::try_from(number).unwrap()
++    }
++
++    /// The front shape of the icon of `wanted`: the fixtures give icon n the
++    /// shapes 100n, 100n + 1 and 100n + 2, back to front.
++    fn front(wanted: PadControl) -> u16 {
++        100 * number_of(wanted) + 2
++    }
++
++    fn is_trigger(number: u32) -> bool {
++        matches!(
++            controls(number),
++            Some([PadControl::LeftTrigger | PadControl::RightTrigger])
++        )
++    }
++
++    /// The fixture icons drawn like the title's: a frame filling the
++    /// 1280-twip cell, a shape, then the letter. A trigger's last two shapes
++    /// are its two letters, the left one first.
++    pub(in crate::prompts) fn title_like() -> Vec<u8> {
++        let fixture = icon_movie(&known_icons());
++        let movie = Movie::parse(&fixture).unwrap();
++        let bodies: Vec<_> = known_icons()
++            .into_iter()
++            .flat_map(|(number, shapes)| {
++                let (next, front) = if is_trigger(number) {
++                    ([300, 320, 600, 960], [680, 320, 980, 960])
++                } else {
++                    ([200, 200, 1080, 1080], [440, 320, 840, 960])
++                };
++                [
++                    solid(shapes[0], WHITE, [0, 0, 1280, 1280]),
++                    solid(shapes[1], LETTERS, next),
++                    solid(shapes[2], LETTERS, front),
++                ]
++            })
++            .collect();
++        movie.replace_shapes(&bodies).unwrap()
++    }
++
++    /// A square half an em wide on the baseline, clockwise with y up.
++    fn square(_: char) -> Option<Glyph> {
++        Some(Glyph {
++            contours: vec![Contour {
++                start: [0.0, 0.0],
++                edges: [[0.0, 0.5], [0.5, 0.5], [0.5, 0.0], [0.0, 0.0]]
++                    .map(Edge::Line)
++                    .to_vec(),
++            }],
++            advance_ems: 0.6,
++        })
++    }
++
++    /// Each shape's look in a movie, by id.
++    fn looks(movie: &[u8]) -> Vec<(u16, Option<ShapeLook>)> {
++        let parsed = Movie::parse(movie).unwrap();
++        let mut ids: Vec<u16> = parsed.shape_counts().keys().copied().collect();
++        ids.sort_unstable();
++        ids.into_iter()
++            .map(|id| (id, parsed.shape_look(id)))
++            .collect()
++    }
++
++    fn look(movie: &[u8], id: u16) -> Option<ShapeLook> {
++        Movie::parse(movie).unwrap().shape_look(id)
++    }
++
++    #[test]
++    fn every_redrawn_icon_changes_and_the_sticks_directions_keep_theirs() {
++        let original = title_like();
++
++        let redrawn = playstation(&original, &label_glyph).unwrap();
++
++        for (number, shapes) in known_icons() {
++            let changed = shapes
++                .iter()
++                .filter(|&&shape| look(&original, shape) != look(&redrawn, shape))
++                .count();
++            match controls(number).and_then(redraw) {
++                Some(_) => assert!(changed > 0, "icon {number}"),
++                None => assert_eq!(changed, 0, "icon {number}"),
++            }
++        }
++        // A face symbol keeps the letters' colour.
++        assert_eq!(
++            look(&redrawn, front(PadControl::A)).unwrap().rgba,
++            Some(LETTERS)
++        );
++    }
++
++    #[test]
++    fn a_face_symbol_is_sized_against_the_disc_and_centred_in_the_frame() {
++        let redrawn = playstation(&title_like(), &square).unwrap();
++
++        // The letter was 640 twips tall, 46% of a 1391-twip disc, around the
++        // frame's middle at 640. The cross is 63% of the disc (877), the
++        // square 62% (863); the triangle 75.5% wide (1050), 0.9 of that tall
++        // (945), and raised 11% of its height (104).
++        let point = |x, y| Point { x, y };
++        for (button, bounds) in [
++            (PadControl::A, (point(202, 202), point(1078, 1078))),
++            (PadControl::X, (point(209, 209), point(1071, 1071))),
++            (PadControl::Y, (point(115, 63), point(1165, 1009))),
++        ] {
++            let drawn = look(&redrawn, front(button)).unwrap();
++            assert_eq!((drawn.low, drawn.high), bounds, "{button:?}");
++        }
++    }
++
++    /// The top and bottom of contours' points.
++    fn extent(contours: &[Contour<Twips>]) -> (f64, f64) {
++        contours
++            .iter()
++            .flat_map(Contour::points)
++            .fold((f64::MAX, f64::MIN), |(low, high), [_, y]| {
++                (low.min(y), high.max(y))
++            })
++    }
++
++    #[test]
++    fn each_symbol_has_its_stroke_and_keeps_its_hole_open() {
++        let disc = 1000.0;
++        // The square (62% of the disc) has its hole a tenth of the disc in
++        // from each side, and the circle (71.5%) a ring 10.5% wide.
++        let square = symbol(Symbol::Square, [500.0; 2], disc);
++        let (top, _) = extent(&square[1..]);
++        assert!((top - (500.0 - 310.0 + 100.0)).abs() < 1e-9);
++        let circle = symbol(Symbol::Circle, [500.0; 2], disc);
++        assert!((circle[0].start[0] - circle[1].start[0] - 105.0).abs() < 1e-9);
++        assert!((circle[0].start[0] - 500.0 - 357.5).abs() < 1e-9);
++        // The cross's bars are 12% of the disc wide: its shortest edges
++        // are their flat ends.
++        let cross = &symbol(Symbol::Cross, [500.0; 2], disc)[0];
++        let mut from = cross.start;
++        let mut shortest = f64::MAX;
++        for edge in &cross.edges {
++            let to = edge.points()[1];
++            shortest = shortest.min((to[0] - from[0]).hypot(to[1] - from[1]));
++            from = to;
++        }
++        assert!((shortest - 120.0).abs() < 1e-9, "{shortest}");
++        // Every hole stays more than a third as tall as its outline.
++        for face in [Symbol::Circle, Symbol::Square, Symbol::Triangle] {
++            let contours = symbol(face, [500.0; 2], disc);
++            let (outer, inner) = (extent(&contours[..1]), extent(&contours[1..]));
++            assert!((inner.1 - inner.0) / (outer.1 - outer.0) > 0.35, "{face:?}");
++        }
++    }
++
++    #[test]
++    fn the_touchpad_is_a_wide_short_silhouette_narrower_at_the_bottom() {
++        let outline = touchpad([500.0; 2], 1000.0);
++
++        // 1.2 frames wide at the top, one at the bottom, half a frame tall,
++        // the bottom bowing down 0.06 of a frame (its control twice that).
++        let corners: Vec<Twips> = outline.edges.iter().map(|edge| edge.points()[1]).collect();
++        assert_eq!(outline.start, [-100.0, 250.0]);
++        assert_eq!(
++            corners,
++            [
++                [1100.0, 250.0],
++                [1000.0, 750.0],
++                [0.0, 750.0],
++                [-100.0, 250.0]
++            ]
++        );
++        assert_eq!(outline.edges[2].points()[0], [500.0, 870.0]);
++    }
++
++    #[test]
++    fn a_stick_click_reads_its_label_in_a_plain_disc() {
++        // The click's frame narrower than the sticks' own discs (1280).
++        let click = front(PadControl::LeftStick);
++        let original = {
++            let movie = title_like();
++            let parsed = Movie::parse(&movie).unwrap();
++            parsed
++                .replace_shapes(&[solid(click - 2, WHITE, [100, 0, 1180, 1280])])
++                .unwrap()
++        };
++
++        let redrawn = playstation(&original, &square).unwrap();
++
++        let disc = look(&redrawn, click - 2).unwrap();
++        let label = look(&redrawn, click).unwrap();
++        // The frame becomes a plain disc as large as the sticks' own icons'
++        // (its curves stay inside), in the frame's colour, around the
++        // title's letter.
++        let point = |x, y| Point { x, y };
++        assert_eq!((disc.low, disc.high), (point(0, 0), point(1280, 1280)));
++        assert_eq!(disc.rgba, Some(WHITE));
++        // "L3", two half-em squares 1.1 ems wide, fill the 909 twips (71%
++        // of the disc) of its room, around the disc's middle.
++        assert_eq!((label.low.x, label.high.x), (186, 1094));
++        assert!((label.low.y + label.high.y - 2 * 640).abs() <= 1);
++        // The shape between (the click's arrow tabs) goes.
++        let tabs = look(&redrawn, click - 1).unwrap();
++        assert_eq!((tabs.low, tabs.high), (point(0, 0), point(0, 0)));
++    }
++
++    #[test]
++    fn a_shoulder_becomes_a_tag_reading_its_name() {
++        let redrawn = playstation(&title_like(), &square).unwrap();
++        let bumper = front(PadControl::LeftShoulder);
++
++        let tag = look(&redrawn, bumper - 2).unwrap();
++        let label = look(&redrawn, bumper).unwrap();
++
++        // The letter was 640 twips tall, so a trigger's tag would be 1143
++        // tall and 1280 wide (the frame's width). A bumper's is half as large
++        // again, in the frame's colour, with the lettering inside it in the
++        // letters' colour.
++        assert_eq!((tag.low.x, tag.high.x), (-320, 1600));
++        assert_eq!((tag.low.y, tag.high.y), (-217, 1497));
++        assert_eq!((tag.rgba, label.rgba), (Some(WHITE), Some(LETTERS)));
++        assert!(label.low.x > tag.low.x && label.high.x < tag.high.x);
++        assert!((label.low.y + label.high.y - 2 * 640).abs() <= 1);
++        // The shape between outlines the tag in the letters' colour, along
++        // its inside edge, so no larger than the tag.
++        let outline = look(&redrawn, bumper - 1).unwrap();
++        assert_eq!(outline.rgba, Some(LETTERS));
++        assert_eq!((outline.low, outline.high), (tag.low, tag.high));
++    }
++
++    /// The fixture with its left trigger drawn in four shapes: a frame in
++    /// `frame`, a piece of the Xbox trigger in `body`, then its two letters in
++    /// `letters`. The movie, and the trigger's first shape.
++    fn four_shape_trigger(frame: [u8; 4], body: [u8; 4], letters: [u8; 4]) -> (Vec<u8>, u16) {
++        use PadControl as C;
++        let mut icons = known_icons();
++        let trigger = icons
++            .iter_mut()
++            .find(|(number, _)| controls(*number) == Some(&[C::LeftTrigger][..]))
++            .unwrap();
++        let first = trigger.1[0];
++        trigger.1 = vec![first, first + 1, first + 2, first + 3];
++        let fixture = icon_movie(&icons);
++        let bodies: Vec<_> = icons
++            .iter()
++            .flat_map(|(_, shapes)| {
++                let four = shapes.len() == 4;
++                let last = shapes.len() - 1;
++                shapes.iter().enumerate().map(move |(at, &shape)| match at {
++                    0 if four => solid(shape, frame, [0, 0, 1280, 1280]),
++                    0 => solid(shape, WHITE, [0, 0, 1280, 1280]),
++                    _ if at == last && four => solid(shape, letters, [680, 320, 980, 960]),
++                    _ if at == last => solid(shape, LETTERS, [680, 320, 980, 960]),
++                    _ if at == last - 1 && four => solid(shape, letters, [300, 320, 600, 960]),
++                    _ if four => solid(shape, body, [100, 100, 1180, 1180]),
++                    _ => solid(shape, LETTERS, [1100, 200, 1180, 1080]),
++                })
++            })
++            .collect();
++        let movie = Movie::parse(&fixture)
++            .unwrap()
++            .replace_shapes(&bodies)
++            .unwrap();
++        (movie, first)
++    }
++
++    #[test]
++    fn a_trigger_drawn_in_four_shapes_keeps_nothing_of_the_xbox_trigger() {
++        let (original, first) = four_shape_trigger(WHITE, LETTERS, LETTERS);
++
++        let redrawn = playstation(&original, &square).unwrap();
++
++        // The tag is filled with the colour the letters stand out on (the
++        // frame's white here), inside a band of the other along its edge:
++        // the piece of the Xbox trigger is the tag's fill, drawn in by the
++        // band, and nothing of the trigger stays.
++        let (tag, piece) = (
++            look(&redrawn, first).unwrap(),
++            look(&redrawn, first + 1).unwrap(),
++        );
++        assert_eq!((tag.rgba, piece.rgba), (Some(LETTERS), Some(WHITE)));
++        assert!(piece.low.x > tag.low.x && piece.high.x < tag.high.x);
++        assert!(piece.low.y > tag.low.y && piece.high.y < tag.high.y);
++        // And the letters still read L2 on the tag.
++        let (left, right) = (
++            look(&redrawn, first + 2).unwrap(),
++            look(&redrawn, first + 3).unwrap(),
++        );
++        assert!(left.high.x < right.low.x);
++    }
++
++    #[test]
++    fn a_trigger_with_a_black_outline_and_black_letters_is_a_white_tag() {
++        // As the title draws its triggers: a black outline, a white body and
++        // black letters. Filled with the outline's black, the tag was a black
++        // box with black letters on it.
++        const BLACK: [u8; 4] = [0, 0, 0, 0xFF];
++        let (original, first) = four_shape_trigger(BLACK, WHITE, BLACK);
++
++        let redrawn = playstation(&original, &square).unwrap();
++
++        let (edge, fill, letter) = (
++            look(&redrawn, first).unwrap(),
++            look(&redrawn, first + 1).unwrap(),
++            look(&redrawn, first + 2).unwrap(),
++        );
++        assert_eq!(
++            (edge.rgba, fill.rgba, letter.rgba),
++            (Some(BLACK), Some(WHITE), Some(BLACK))
++        );
++        assert!(fill.low.x > edge.low.x && fill.high.x < edge.high.x);
++        assert!(letter.low.x > fill.low.x && letter.high.y < fill.high.y);
++    }
++
++    #[test]
++    fn a_tag_is_never_filled_with_its_letters_colour() {
++        const BLACK: [u8; 4] = [0, 0, 0, 0xFF];
++        assert_eq!(tag_fill(BLACK, &[BLACK]), WHITE);
++        assert_eq!(tag_fill(WHITE, &[WHITE]), BLACK);
++        assert_eq!(tag_fill(BLACK, &[BLACK, WHITE]), WHITE);
++        assert_eq!(tag_fill(LETTERS, &[WHITE]), WHITE);
++        // Light grey under black letters is read on; under white ones it is not.
++        let grey = [0xC8, 0xC8, 0xC8, 0xFF];
++        assert_eq!(tag_fill(BLACK, &[grey]), grey);
++        assert_eq!(tag_fill(WHITE, &[grey]), BLACK);
++    }
++
++    #[test]
++    fn a_trigger_puts_its_two_characters_on_its_tag() {
++        let redrawn = playstation(&title_like(), &square).unwrap();
++        let trigger = front(PadControl::LeftTrigger);
++
++        let tag = look(&redrawn, trigger - 2).unwrap();
++        let left = look(&redrawn, trigger - 1).unwrap();
++        let right = look(&redrawn, trigger).unwrap();
++
++        // "L" in the left letter's shape and "2" in the right one's, both
++        // on the tag and around its middle.
++        assert!(tag.low.x <= left.low.x && left.high.x < right.low.x);
++        assert!(right.high.x <= tag.high.x);
++        for drawn in [left, right] {
++            assert!((drawn.low.y + drawn.high.y - 2 * 640).abs() <= 1);
++        }
++    }
++
++    #[test]
++    fn a_trigger_with_no_shape_to_spare_is_a_tag_its_letters_stand_out_on() {
++        // The fixture's triggers are a frame and their two letters.
++        let redrawn = playstation(&title_like(), &square).unwrap();
++        let trigger = front(PadControl::LeftTrigger);
++
++        let tag = look(&redrawn, trigger - 2).unwrap();
++
++        // The frame's white, which the dark letters stand out on.
++        assert_eq!(tag.rgba, Some(WHITE));
++    }
++
++    #[test]
++    fn the_touchpad_is_outlined_in_the_colour_of_views_lines() {
++        let redrawn = playstation(&title_like(), &square).unwrap();
++        let view = front(PadControl::View);
++
++        let silhouette = look(&redrawn, view - 2).unwrap();
++        let outline = look(&redrawn, view).unwrap();
++
++        // The silhouette keeps the frame's colour; View's lines become a band
++        // in their own colour along its inside edge.
++        assert_eq!(
++            (silhouette.rgba, outline.rgba),
++            (Some(WHITE), Some(LETTERS))
++        );
++        assert_eq!(
++            (outline.low, outline.high),
++            (silhouette.low, silhouette.high)
++        );
++    }
++
++    /// The points a contour runs through, its start first and last.
++    fn through(contour: &Contour<Twips>) -> Vec<Twips> {
++        std::iter::once(contour.start)
++            .chain(contour.edges.iter().map(|edge| match *edge {
++                Edge::Line(to) | Edge::Curve { to, .. } => to,
++            }))
++            .collect()
++    }
++
++    #[test]
++    fn a_ring_is_the_outline_with_the_shrunk_outline_as_its_hole() {
++        let outer = rounded_box([500.0; 2], [200.0, 100.0], 20.0);
++        let inner = rounded_box([500.0; 2], [180.0, 80.0], 2.0);
++        let band = ring(outer.clone(), &inner);
++
++        // The outline as it was, then the hole through the same points as
++        // the shrunk outline, the other way round.
++        assert_eq!(band.len(), 2);
++        assert_eq!(band[0], outer);
++        let mut back = through(&inner);
++        back.reverse();
++        assert_eq!(through(&band[1]), back);
++        assert!(turning(&through(&band[0])) > 0.0);
++        assert!(turning(&through(&band[1])) < 0.0);
++    }
++
++    #[test]
++    fn menu_becomes_the_options_button_with_no_disc() {
++        let redrawn = playstation(&title_like(), &square).unwrap();
++        let menu = front(PadControl::Menu);
++
++        let button = look(&redrawn, menu - 2).unwrap();
++
++        // Three lines 48% of the frame wide over a pill 32% wide, all 110%
++        // of the frame tall around its middle, in the frame's colour.
++        assert_eq!(button.rgba, Some(WHITE));
++        assert_eq!((button.low.x, button.high.x), (333, 947));
++        assert_eq!((button.low.y, button.high.y), (-67, 1347));
++        for gone in [menu - 1, menu] {
++            let gone = look(&redrawn, gone).unwrap();
++            assert_eq!(
++                (gone.low, gone.high),
++                (Point { x: 0, y: 0 }, Point { x: 0, y: 0 })
++            );
++        }
++        assert_eq!(options([0.0; 2], 1000.0).len(), 4);
++    }
++
++    #[test]
++    fn the_pad_is_four_arrows_the_pressed_ones_bright() {
++        use PadControl as C;
++        let redrawn = playstation(&title_like(), &square).unwrap();
++        let up = front(C::Up);
++
++        let dim = look(&redrawn, up - 2).unwrap();
++        let bright = look(&redrawn, up).unwrap();
++
++        // Up alone is solid white, above the cell's middle; the three others
++        // solid mid-grey.
++        assert_eq!(bright.rgba, Some(WHITE));
++        assert_eq!(dim.rgba, Some([0x8A, 0x8A, 0x8A, 0xFF]));
++        assert!(bright.high.y < 640);
++        assert!(dim.high.y > 640 && dim.low.x < 640 && dim.high.x > 640);
++        // Each arrow is a five-sided arm pointing at the middle, apart from
++        // the others.
++        for direction in [C::Up, C::Right, C::Down, C::Left] {
++            let arm = arrow([0.0; 2], 1000.0, direction);
++            assert_eq!(arm.edges.len(), 5, "{direction:?}");
++            let nearest = arm
++                .points()
++                .map(|[x, y]| x.hypot(y))
++                .fold(f64::MAX, f64::min);
++            assert!((nearest - 50.0).abs() < 1e-9, "{direction:?}");
++        }
++    }
++
++    #[test]
++    fn an_icon_whose_letter_is_not_one_colour_keeps_its_picture() {
++        let mut gradient = title_like();
++        let id = front(PadControl::A);
++        // The letter's fill made a gradient (type 0x10). The shape's tag
++        // is a long header, a length, then the id, the bounds, the count of
++        // fills and the first one's type.
++        let header = ((32u16 << 6) | 0x3F).to_le_bytes();
++        let tag = gradient
++            .windows(8)
++            .position(|bytes| bytes[..2] == header && bytes[6..] == id.to_le_bytes())
++            .unwrap();
++        let bounds = tag + 8;
++        let width = usize::from(gradient[bounds] >> 3);
++        let fill = bounds + (5 + 4 * width).div_ceil(8) + 1;
++        gradient[fill] = 0x10;
++        assert_eq!(look(&gradient, id).unwrap().rgba, None);
++
++        let redrawn = playstation(&gradient, &square).unwrap();
++
++        assert_eq!(look(&redrawn, id), look(&gradient, id));
++    }
++
++    #[test]
++    fn lettering_without_glyphs_leaves_the_shoulders_alone() {
++        let original = title_like();
++
++        let redrawn = playstation(&original, &|_| None).unwrap();
++
++        let bumper = front(PadControl::LeftShoulder);
++        let cross = front(PadControl::A);
++        assert_eq!(look(&redrawn, bumper), look(&original, bumper));
++        assert_ne!(look(&redrawn, cross), look(&original, cross));
++    }
++
++    #[test]
++    fn a_movie_that_is_not_the_icon_movie_or_has_no_letters_is_refused() {
++        assert_eq!(playstation(b"GFX", &square), Err(Refusal::NotIconMovie));
++        // The fixtures' own shapes have no bounds to read.
++        assert_eq!(
++            playstation(&icon_movie(&known_icons()), &square),
++            Err(Refusal::NothingDrawn)
++        );
++    }
++
++    #[test]
++    fn every_symbol_is_filled_outside_and_hollow_inside() {
++        let corners = |contour: &Contour<Twips>| -> Vec<Twips> {
++            std::iter::once(contour.start)
++                .chain(contour.edges.iter().map(|edge| edge.points()[1]))
++                .collect()
++        };
++        let mut drawn: Vec<(String, Vec<Contour<Twips>>)> = [
++            Symbol::Cross,
++            Symbol::Circle,
++            Symbol::Square,
++            Symbol::Triangle,
++        ]
++        .into_iter()
++        .map(|face| (format!("{face:?}"), symbol(face, [640.0, 640.0], 640.0)))
++        .collect();
++        drawn.push(("touchpad".to_owned(), vec![touchpad([640.0; 2], 1280.0)]));
++        for (name, contours) in &drawn {
++            assert!(turning(&corners(&contours[0])) > 0.0, "{name}");
++            for hole in &contours[1..] {
++                assert!(turning(&corners(hole)) < 0.0, "{name}");
++            }
++            // Closed once rounded, as a shape needs.
++            assert!(gfx::shape(1, WHITE, &rounded(contours)).is_some(), "{name}");
++        }
++        assert_eq!(symbol(Symbol::Cross, [0.0; 2], 6.0).len(), 1);
++    }
++
++    #[test]
++    fn every_icon_becomes_a_symbol_a_label_or_keeps_its_picture() {
++        use PadControl as C;
++        for &(number, controls) in ICONS {
++            let expected = match controls {
++                [C::A] => Some(Redraw::Face(Symbol::Cross)),
++                [C::B] => Some(Redraw::Face(Symbol::Circle)),
++                [C::X] => Some(Redraw::Face(Symbol::Square)),
++                [C::Y] => Some(Redraw::Face(Symbol::Triangle)),
++                [C::LeftShoulder] => Some(Redraw::Bumper("L1")),
++                [C::RightShoulder] => Some(Redraw::Bumper("R1")),
++                [C::LeftTrigger] => Some(Redraw::Trigger("L2")),
++                [C::RightTrigger] => Some(Redraw::Trigger("R2")),
++                [C::LeftStick] => Some(Redraw::Stick("L3")),
++                [C::RightStick] => Some(Redraw::Stick("R3")),
++                [C::View] => Some(Redraw::Touchpad),
++                [C::Menu] => Some(Redraw::Options),
++                [C::Up | C::Down | C::Left | C::Right, ..] => Some(Redraw::Dpad(controls)),
++                // The sticks' directions keep their pictures.
++                _ => None,
++            };
++            assert_eq!(redraw(controls), expected, "icon {number}");
++        }
++        let redrawn: Vec<u32> = ICONS
++            .iter()
++            .filter(|(_, controls)| redraw(controls).is_some())
++            .map(|&(number, _)| number)
++            .collect();
++        let mut expected: Vec<u32> = (4..=11).collect();
++        expected.extend([16, 25]);
++        expected.extend(30..=39);
++        assert_eq!(redrawn, expected);
++    }
++
++    #[test]
++    fn every_drawn_outline_is_closed_and_stays_in_the_cell() {
++        let in_cell = |point: Twips| point.iter().all(|&at| (0.0..=1280.0).contains(&at));
++        let outlines: Vec<Vec<Contour<Twips>>> = [
++            Symbol::Cross,
++            Symbol::Circle,
++            Symbol::Square,
++            Symbol::Triangle,
++        ]
++        .into_iter()
++        .map(|face| symbol(face, [640.0, 640.0], 640.0))
++        .collect();
++        for contours in &outlines {
++            assert!(contours.iter().flat_map(Contour::points).all(in_cell));
++            for contour in rounded(contours) {
++                assert_eq!(contour.edges.last().unwrap().points()[1], contour.start);
++            }
++        }
++        // And every shape of a redrawn movie, curves' controls included,
++        // but those drawn larger than their frame: the touchpad and its
++        // outline, Options, and a bumper's tag, its outline and lettering.
++        let original = title_like();
++        let redrawn = playstation(&original, &square).unwrap();
++        let mut larger: Vec<u16> = [
++            PadControl::View,
++            PadControl::Menu,
++            PadControl::LeftShoulder,
++            PadControl::RightShoulder,
++        ]
++        .map(|control| front(control) - 2)
++        .to_vec();
++        larger.push(front(PadControl::View));
++        larger.extend(
++            [PadControl::LeftShoulder, PadControl::RightShoulder].map(|control| front(control) - 1),
++        );
++        for ((_, before), (id, after)) in looks(&original).into_iter().zip(looks(&redrawn)) {
++            let after = after.unwrap();
++            // A bumper's lettering grows with its tag.
++            let label = |shoulder| front(shoulder) == id;
++            let bumper = label(PadControl::LeftShoulder) || label(PadControl::RightShoulder);
++            if Some(after) != before && !larger.contains(&id) && !bumper {
++                assert!(after.low.x >= 0 && after.low.y >= 0, "{id}");
++                assert!(after.high.x <= 1280 && after.high.y <= 1280, "{id}");
++            }
++        }
++    }
++
++    #[test]
++    fn a_movie_with_too_few_icons_is_left_as_it_is() {
++        // 19 known icons, the face buttons among them: some other movie.
++        let mut icons = known_icons();
++        icons.retain(|&(number, _)| number >= 21);
++        icons.truncate(19);
++
++        assert_eq!(
++            playstation(&icon_movie(&icons), &square),
++            Err(Refusal::NotIconMovie)
++        );
++    }
++
++    #[test]
++    fn the_triangle_is_drawn_in_evenly() {
++        let corners = triangle_corners([0.0, 0.0], 600.0);
++        let inner = inset(corners, 100.0);
++
++        // Each inner corner lies 100 twips inside the two sides it meets.
++        let distance = |point: Twips, a: Twips, b: Twips| {
++            ((b[0] - a[0]) * (a[1] - point[1]) - (a[0] - point[0]) * (b[1] - a[1])).abs()
++                / (b[0] - a[0]).hypot(b[1] - a[1])
++        };
++        for index in 0..3 {
++            let (a, b) = (corners[index], corners[(index + 1) % 3]);
++            for corner in [inner[index], inner[(index + 1) % 3]] {
++                assert!((distance(corner, a, b) - 100.0).abs() < 1e-6);
++            }
++        }
++        let filled = polygon(&corners, true);
++        assert_eq!(filled.edges.last().unwrap().points()[1], filled.start);
++    }
++}
+diff --git a/docs/SETTINGS.md b/docs/SETTINGS.md
+index a624b99d9e577139e1d7a42d2716773bc74dccf0..b901050372bd34ba83ad90e2ed55f6c5d33454c4 100644
+--- a/docs/SETTINGS.md
++++ b/docs/SETTINGS.md
+@@ -37,6 +37,7 @@ choices or the accepted range.
+ | Setting | Default | Values | Effect |
+ |---|---|---|---|
+ | `VICTORY_KBM_PC` | unset | 0, 1 | PC-style keyboard and mouse (see [Controls](CONTROLS.md)) |
++| `VICTORY_PROMPTS` | `xbox` | xbox, playstation | Controller button pictures for the supported Xbox Series master executable. Applies on restart. |
+ | `VICTORY_DUALSENSE` | unset | 0, 1 | DualSense on USB: light bar, adaptive triggers and haptics |
+ | `VICTORY_DUALSHOCK` | unset | 0, 1 | DualShock 4 on USB or Bluetooth: light bar colours only |
+ | `VICTORY_RUMBLE_GAIN` | `2` | 0.5 to 8 | Controller motor strength |
+diff --git a/run.conf.default b/run.conf.default
+index 2cfdfd685fd939509d63deb5fc6dc938f59381ff..bc2e16a4a3ef1e3a61a5ebfffe3ad5f24aff71ca 100644
+--- a/run.conf.default
++++ b/run.conf.default
+@@ -345,6 +345,11 @@ VICTORY_BVH_LOOKAHEAD=
+ # label: PC keyboard and mouse
+ VICTORY_KBM_PC=
+ 
++# Button pictures in the game's prompt movie. Applies on restart.
++# choices: xbox|playstation
++# label: Controller prompts
++VICTORY_PROMPTS=xbox
++
+ # A DualSense on USB: the PS5 build's light bar, adaptive triggers and haptics
+ # (see Controls in the README).
+ # label: DualSense features
