@@ -3,7 +3,7 @@ Add optional PlayStation button prompts to Victory-xmem
 
 This patch adds an optional PlayStation prompt style to VIctory-xmem. It redraws the controller icons in memory, including Cross, Circle, Square, Triangle, L1/R1, L2/R2, L3/R3, the D-pad, touchpad, and Options button.
 
-The patch is based on VIctory-xmem `0fd7614`. The prompt hook is limited to the supported Xbox Series master executable. The redraw is adapted from [Darner’s PlayStation prompt implementation](https://github.com/tyr0nsur/Darner/blob/e3dc83a1d3b8fd16de2302d496d4cb11b25bc38f/crates/darner-game/src/prompts/playstation.rs).
+The patch is based on [VIctory-xmem](https://github.com/lobomfz/VIctory-xmem/tree/main) `0fd7614`. The prompt hook is limited to the supported Xbox Series master executable. The redraw is adapted from [Darner’s PlayStation prompt implementation](https://github.com/tyr0nsur/Darner/blob/e3dc83a1d3b8fd16de2302d496d4cb11b25bc38f/crates/darner-game/src/prompts/playstation.rs).
 
 ### How to try it
 
